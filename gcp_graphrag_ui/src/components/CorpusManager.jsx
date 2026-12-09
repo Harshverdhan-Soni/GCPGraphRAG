@@ -109,11 +109,25 @@ export default function CorpusManager({ onClose, onCorpusChange }) {
     setTimeout(() => isErr ? setError(null) : setSuccess(null), 5000);
   }, []);
 
-  const fetchCorpus = useCallback(async () => {
+  const fetchCorpus = useCallback(async (retries = 3) => {
     setLoading(true);
     try {
-      const data = await api.getCorpus();
-      const docs = data.documents || [];
+      let docs = [];
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const data = await api.getCorpus();
+          docs = data.documents || [];
+          // If empty and more retries, wait and try again
+          if (docs.length === 0 && attempt < retries) {
+            await new Promise(r => setTimeout(r, 1500));
+            continue;
+          }
+          break;
+        } catch (e) {
+          if (attempt === retries) throw e;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      }
       setTotalDocs(docs.length);
       setGroups(groupBySource(docs));
     } catch (e) { flash(e.message, true); }
@@ -199,8 +213,13 @@ export default function CorpusManager({ onClose, onCorpusChange }) {
       const r = await api.rebuildIndex();
       clearInterval(interval);
       setRebuildPct(100);
-      setTimeout(() => { setRebuilding(false); setRebuildPct(0); }, 1200);
-      flash(`Index rebuilt — ${r.vectors} vectors.`);
+      flash("Index rebuilt — " + (r.vectors || 0) + " vectors.");
+      // Wait for FAISS to finish writing, then refresh corpus list
+      setTimeout(async () => {
+        setRebuilding(false);
+        setRebuildPct(0);
+        await fetchCorpus();
+      }, 1500);
     } catch (e) {
       clearInterval(interval);
       setRebuilding(false); setRebuildPct(0);
@@ -209,12 +228,33 @@ export default function CorpusManager({ onClose, onCorpusChange }) {
   }
 
   async function handleReset() {
+    setLoading(true);
     try {
       await api.resetCorpus();
+      // Demo corpus takes ~15-30s to embed with BGE-M3
+      // Poll until documents appear
+      let attempts = 0;
+      while (attempts < 20) {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const data = await api.getCorpus();
+          const docs = data.documents || [];
+          if (docs.length > 0) {
+            setTotalDocs(docs.length);
+            setGroups(groupBySource(docs));
+            onCorpusChange();
+            flash("Demo corpus loaded — " + docs.length + " chunks ready.");
+            return;
+          }
+        } catch (_) {}
+        attempts++;
+      }
+      // Timed out — fetch anyway
       await fetchCorpus();
       onCorpusChange();
-      flash("Demo corpus loaded and indexed.");
+      flash("Demo corpus loading — check Ingest monitor for progress.");
     } catch (e) { flash(e.message, true); }
+    finally { setLoading(false); }
   }
 
   // ── Add text with progress ─────────────────────────────────────────

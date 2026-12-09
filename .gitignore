@@ -1,0 +1,58 @@
+# ---- Python environments / caches ----
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ---- Model weights & HF caches (re-downloadable: download_all_models.py) ----
+gcp_graphrag/model_cache/
+gcp_graphrag/mdeberta-fix/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# ---- Data generated at runtime (rebuildable) ----
+gcp_graphrag/corpus/data/
+gcp_graphrag/corpus/files/research_eval/
+gcp_graphrag/research/eval/
+gcp_graphrag/benchmark_results/
+gcp_graphrag/research_results/
+*.npy
+*.faiss
+*.index
+*.db
+*.sqlite*
+
+# ---- Archives / large datasets ----
+*.zip
+*.tar.gz
+*.7z
+gcp_graphrag/spdocvqa_*
+
+# ---- Temp / local ----
+_gap3_step*.py
+.env
+.env.local
+*.log
+node_modules/
+dist/
+.DS_Store
+
+sutradhar/
+
+# eval datasets (rebuildable via research/datasets.py); keep query files
+eval/*/*
+!eval/*/queries.jsonl
+
+# raw downloaded datasets
+gcp_graphrag/research/musique_data_v1.0/
+*.jsonl
+!eval/*/queries.jsonl
+
+gcp_graphrag/corpus/files/uploads/
+~$*

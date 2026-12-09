@@ -18,7 +18,7 @@ import logging
 from pathlib import Path
 import numpy as np
 
-from corpus.store import add_document, build_faiss, load_all
+from corpus.store import add_document, add_documents_bulk, build_faiss, load_all
 from retrieval.embedder import MultimodalEmbedder
 from config.settings import PipelineConfig
 
@@ -137,6 +137,112 @@ def ingest_folder(
     _, embs = load_all()
     if len(embs) > 0:
         build_faiss(embs)
+    return results
+
+
+def ingest_files_bulk(
+    filepaths: list,
+    embedder: MultimodalEmbedder,
+    lang: str = "en",
+    provenance_score: float = 0.85,
+    chunk_size: int = 400,
+    chunk_overlap: int = 50,
+    batch_flush: int = 500,
+    progress_cb=None,
+) -> dict:
+    """
+    Ingest many files (given as an explicit list of paths) using batched
+    corpus writes instead of one add_document() call per chunk.
+
+    Use this instead of enqueueing files onto the shared multi-threaded
+    ingest worker queue (corpus/worker.py) when importing a large batch at
+    once — e.g. hundreds/thousands of converted research-dataset context
+    files. add_document()'s per-document read-whole-file/append/write-whole-
+    file pattern is O(N) per call (O(N^2) total for N documents) AND, when
+    several worker threads call it concurrently, races on embeddings.npy and
+    can corrupt it ("file seems not fully written"). This function reads,
+    chunks, OCRs and embeds each file the same way ingest_file() does, but
+    buffers the resulting (doc, embedding) pairs and flushes them via
+    add_documents_bulk() every `batch_flush` documents — one file rewrite per
+    batch instead of one per document, and no cross-thread races since it
+    runs to completion in a single call/thread.
+    """
+    results = {"text": 0, "image": 0, "audio": 0, "skipped": 0, "errors": 0,
+               "chunks_added": 0, "duplicates": 0}
+    buf_docs: list = []
+    buf_embs: list = []
+
+    def _flush():
+        nonlocal buf_docs, buf_embs
+        if not buf_docs:
+            return
+        summary = add_documents_bulk(buf_docs, buf_embs)
+        results["chunks_added"] += summary["added"]
+        results["duplicates"]   += summary["duplicates"]
+        buf_docs, buf_embs = [], []
+
+    total = len(filepaths)
+    for i, filepath in enumerate(filepaths):
+        path = Path(filepath)
+        ext  = path.suffix.lower()
+        modality = _modality(ext)
+        if modality is None:
+            results["skipped"] += 1
+            if progress_cb:
+                progress_cb(i + 1, total, f"skipped {path.name} (unsupported type)")
+            continue
+
+        try:
+            src = path.stem
+            if modality == "text":
+                text   = _read_text(path)
+                chunks = _chunk(text, chunk_size, chunk_overlap)
+                docs = [
+                    {"content": c, "filepath": str(path), "modality": "text",
+                     "source": src, "lang": lang, "provenance_score": provenance_score}
+                    for c in chunks
+                ]
+            elif modality == "image":
+                ocr_text = _ocr_image(path)
+                content = str(path.resolve())
+                if ocr_text:
+                    docs = [
+                        {"content": content, "filepath": str(path), "modality": "image",
+                         "source": src, "lang": lang, "provenance_score": provenance_score},
+                        {"content": f"[IMAGE: {path.name}] {ocr_text}", "filepath": str(path),
+                         "modality": "text", "source": src + "_ocr",
+                         "lang": lang, "provenance_score": provenance_score * 0.9},
+                    ]
+                else:
+                    docs = [{"content": content, "filepath": str(path), "modality": "image",
+                             "source": src, "lang": lang, "provenance_score": provenance_score}]
+            else:  # audio
+                content = str(path.resolve())
+                docs = [{"content": content, "filepath": str(path), "modality": "audio",
+                         "source": src, "lang": lang, "provenance_score": provenance_score}]
+
+            for doc in docs:
+                emb = _embed(embedder, doc)
+                buf_docs.append(doc)
+                buf_embs.append(emb)
+
+            results[modality] += len(docs)
+        except Exception as e:
+            logger.error(f"Bulk ingest failed for {path.name}: {e}")
+            results["errors"] += 1
+
+        if len(buf_docs) >= batch_flush:
+            _flush()
+        if progress_cb:
+            progress_cb(i + 1, total, f"ingesting {path.name} ({i+1}/{total})")
+
+    _flush()
+
+    _, embs = load_all()
+    if len(embs) > 0:
+        build_faiss(embs)
+
+    logger.info(f"Bulk ingest complete: {results}")
     return results
 
 

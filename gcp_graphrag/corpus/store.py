@@ -10,7 +10,7 @@ Files:
   corpus/data/faiss.index    – FAISS ANN index
   corpus/data/embeddings.npy – float32 matrix  (N, dim)
 """
-import sqlite3, hashlib, logging
+import sqlite3, hashlib, logging, threading
 import numpy as np
 from pathlib import Path
 
@@ -20,6 +20,18 @@ CORPUS_DIR = Path("corpus/data")
 DB_PATH    = CORPUS_DIR / "corpus.db"
 IDX_PATH   = CORPUS_DIR / "faiss.index"
 EMB_PATH   = CORPUS_DIR / "embeddings.npy"
+
+# embeddings.npy is a single flat file with no built-in concurrency control:
+# add_document() does read-whole-file -> append one row -> write-whole-file.
+# With multiple ingest worker threads (corpus/worker.py, N_WORKERS>1) running
+# concurrently — which is exactly what happens during a bulk dataset-prep
+# ingestion of hundreds/thousands of files — two threads can race: one
+# thread's np.save() (header-then-bytes, not atomic) can be caught mid-write
+# by another thread's np.load(), producing "Failed to read all data for
+# array ... (file seems not fully written?)" and, worse, silently dropping
+# whichever writer lost the race. This lock serialises all read-modify-write
+# access to embeddings.npy so concurrent ingestion is correct rather than racy.
+_MATRIX_LOCK = threading.Lock()
 
 # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -75,38 +87,125 @@ def add_document(doc: dict, embedding: np.ndarray) -> int:
     Upsert one document + its embedding vector.
     Returns the SQLite row id.
     Skips exact duplicates (SHA-256 of content).
+
+    Thread-safe: the whole read-modify-write of embeddings.npy is serialised
+    via _MATRIX_LOCK (see its docstring for why this matters under concurrent
+    ingest workers). For bulk loads (hundreds/thousands of documents at once,
+    e.g. a research dataset import) prefer add_documents_bulk() instead —
+    it's both correct AND far faster (one file rewrite instead of N).
     """
     content = str(doc.get("content", ""))
     sha     = hashlib.sha256(content.encode()).hexdigest()
+    embedding = embedding.reshape(1, -1).astype(np.float32)
 
-    # Append vector to matrix and get its row index
-    matrix  = _load_matrix()
-    emb_row = len(matrix)                        # next available row
-    matrix  = np.vstack([matrix, embedding.reshape(1, -1).astype(np.float32)])
-    _save_matrix(matrix)
+    with _MATRIX_LOCK:
+        matrix = _load_matrix()
 
-    with _conn() as c:
-        cur = c.execute(
-            """INSERT OR IGNORE INTO docs
-               (sha256, content, filepath, modality, source, lang, provenance_score, emb_row)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (sha, content, doc.get("filepath", ""),
-             doc.get("modality", "text"), doc.get("source", ""),
-             doc.get("lang", "en"), doc.get("provenance_score", 0.8),
-             emb_row),
-        )
-        if cur.lastrowid and cur.lastrowid > 0:
-            doc_id = cur.lastrowid
-            logger.debug(f"Added doc id={doc_id} emb_row={emb_row} source={doc.get('source')}")
-        else:
-            # Duplicate — row was ignored; trim the vector we just appended
-            matrix = matrix[:emb_row]
-            _save_matrix(matrix)
-            doc_id = c.execute(
-                "SELECT id FROM docs WHERE sha256=?", (sha,)
-            ).fetchone()[0]
-            logger.debug(f"Skipped duplicate sha={sha[:8]}")
+        # If matrix has existing vectors, check dim matches
+        if len(matrix) > 0 and matrix.shape[1] != embedding.shape[1]:
+            raise ValueError(
+                "Embedding dimension mismatch: DB has "
+                + str(matrix.shape[1]) + "-dim vectors but new embedding is "
+                + str(embedding.shape[1]) + "-dim. "
+                "Wipe corpus/data/ and re-ingest to fix."
+            )
+
+        emb_row = len(matrix)
+        matrix  = np.vstack([matrix, embedding]) if len(matrix) > 0 else embedding
+        _save_matrix(matrix)
+
+        with _conn() as c:
+            cur = c.execute(
+                """INSERT OR IGNORE INTO docs
+                   (sha256, content, filepath, modality, source, lang, provenance_score, emb_row)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (sha, content, doc.get("filepath", ""),
+                 doc.get("modality", "text"), doc.get("source", ""),
+                 doc.get("lang", "en"), doc.get("provenance_score", 0.8),
+                 emb_row),
+            )
+            if cur.lastrowid and cur.lastrowid > 0:
+                doc_id = cur.lastrowid
+                logger.debug(f"Added doc id={doc_id} emb_row={emb_row} source={doc.get('source')}")
+            else:
+                # Duplicate — row was ignored; trim the vector we just appended
+                matrix = matrix[:emb_row]
+                _save_matrix(matrix)
+                doc_id = c.execute(
+                    "SELECT id FROM docs WHERE sha256=?", (sha,)
+                ).fetchone()[0]
+                logger.debug(f"Skipped duplicate sha={sha[:8]}")
     return doc_id
+
+
+def add_documents_bulk(docs: list[dict], embeddings: list[np.ndarray]) -> dict:
+    """
+    Insert many documents in ONE read-modify-write of embeddings.npy and ONE
+    SQLite transaction, instead of one full-file rewrite per document like
+    add_document() does. For N documents this turns an O(N^2) I/O pattern
+    (each of N appends rewrites the whole growing file) into O(N) — the
+    difference between a few seconds and many minutes when bulk-loading a
+    dataset with thousands of chunks (e.g. a research benchmark corpus).
+
+    Also thread-safe via _MATRIX_LOCK, and does the same SHA-256 dedup as
+    add_document() (duplicates — either already in the corpus, or repeated
+    within this same batch — are skipped, not double-inserted).
+
+    Returns {"added": n_new, "duplicates": n_skipped, "total": len(docs)}.
+    (Unlike add_document(), this does not return per-row SQLite ids —
+    executemany() doesn't give reliable per-row lastrowids, and bulk callers
+    such as the research dataset importer only need the summary counts.)
+    """
+    if not docs:
+        return {"added": 0, "duplicates": 0, "total": 0}
+    if len(docs) != len(embeddings):
+        raise ValueError(f"docs ({len(docs)}) and embeddings ({len(embeddings)}) length mismatch")
+
+    contents = [str(d.get("content", "")) for d in docs]
+    shas     = [hashlib.sha256(c.encode()).hexdigest() for c in contents]
+    embs     = np.stack([np.asarray(e, dtype=np.float32).reshape(-1) for e in embeddings])
+
+    with _MATRIX_LOCK:
+        matrix = _load_matrix()
+        if len(matrix) > 0 and matrix.shape[1] != embs.shape[1]:
+            raise ValueError(
+                "Embedding dimension mismatch: DB has "
+                + str(matrix.shape[1]) + "-dim vectors but new embeddings are "
+                + str(embs.shape[1]) + "-dim. Wipe corpus/data/ and re-ingest to fix."
+            )
+
+        with _conn() as c:
+            existing = {row[0] for row in c.execute("SELECT sha256 FROM docs").fetchall()}
+
+            seen_in_batch = set()
+            new_rows, new_embs = [], []
+            emb_row = len(matrix)
+            for doc, sha, emb in zip(docs, shas, embs):
+                if sha in existing or sha in seen_in_batch:
+                    continue
+                seen_in_batch.add(sha)
+                new_rows.append((sha, str(doc.get("content", "")), doc.get("filepath", ""),
+                                  doc.get("modality", "text"), doc.get("source", ""),
+                                  doc.get("lang", "en"), doc.get("provenance_score", 0.8),
+                                  emb_row))
+                new_embs.append(emb)
+                emb_row += 1
+
+            if new_embs:
+                matrix = np.vstack([matrix, np.stack(new_embs)]) if len(matrix) > 0 else np.stack(new_embs)
+                _save_matrix(matrix)
+                c.executemany(
+                    """INSERT OR IGNORE INTO docs
+                       (sha256, content, filepath, modality, source, lang, provenance_score, emb_row)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    new_rows,
+                )
+                c.commit()
+
+        n_added = len(new_rows)
+        n_dupes = len(docs) - n_added
+        logger.info(f"Bulk-added {n_added}/{len(docs)} document(s) ({n_dupes} duplicate(s) skipped)")
+    return {"added": n_added, "duplicates": n_dupes, "total": len(docs)}
 
 
 def load_all() -> tuple[list[dict], np.ndarray]:
@@ -141,7 +240,19 @@ def load_all() -> tuple[list[dict], np.ndarray]:
             rng = np.random.default_rng(m["id"])
             vecs.append(rng.standard_normal(768).astype(np.float32))
 
-    embs = np.vstack(vecs).astype(np.float32) if vecs else np.empty((0, 768), dtype=np.float32)
+    if not vecs:
+        return meta, np.empty((0, 1024), dtype=np.float32)
+    # Filter out wrong-dim vectors to prevent crash on mixed corpus
+    target_dim = max(v.shape[0] for v in vecs)
+    good = [v for v in vecs if v.shape[0] == target_dim]
+    bad  = len(vecs) - len(good)
+    if bad > 0:
+        import logging
+        logging.getLogger("corpus.store").warning(
+            str(bad) + " vectors skipped (wrong dim). Wipe corpus/data/ to fix."
+        )
+        meta = meta[:len(good)]
+    embs = np.vstack(good).astype(np.float32)
     return meta, embs
 
 
@@ -228,11 +339,13 @@ def rebuild_index_from_matrix() -> int:
     return len(matrix)
 
 
-def rebuild_embeddings_from_db(embedder) -> int:
+def rebuild_embeddings_from_db(embedder, progress_cb=None) -> int:
     """
     Full re-embed: runs the encoder on every document in SQLite.
-    Only needed after a DB corruption or schema migration.
-    Prefer rebuild_index_from_matrix() for normal use.
+    Needed after a DB corruption/schema migration, OR when switching the
+    active embedding model (see corpus/reindex.py) — a different model
+    almost always has a different output dimension, so every vector must be
+    regenerated, not just appended to.
     """
     _ensure_dirs()
     with _conn() as c:
@@ -246,7 +359,8 @@ def rebuild_embeddings_from_db(embedder) -> int:
         return 0
 
     vecs = []
-    for row_id, content, modality, lang in rows:
+    total = len(rows)
+    for i, (row_id, content, modality, lang) in enumerate(rows):
         try:
             if modality == "image":
                 p = Path(str(content))
@@ -265,6 +379,8 @@ def rebuild_embeddings_from_db(embedder) -> int:
             vecs.append(embedder._normalise(
                 rng.standard_normal(embedder.dim).astype("float32")
             ))
+        if progress_cb:
+            progress_cb(i + 1, total, f"re-embedding doc {i + 1}/{total}")
 
     matrix = np.vstack(vecs).astype(np.float32)
     _save_matrix(matrix)

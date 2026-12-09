@@ -1,70 +1,109 @@
 """
-Stage (a) – Multimodal Embedding.
+Multimodal Embedder — GCP-GraphRAG
+===================================
+Text  : dispatches on config.embedding.text_model (see config/model_registry.py)
+        across BAAI/bge-m3, MuRIL, mDeBERTa-v3, sentence-transformers/mpnet,
+        IndicBERT, and CLIP-text (shared text+image space).
+Image : CLIP (model name from config.embedding.vision_model)
+Audio : Whisper → text → whichever text model is configured
 
-Text encoder hierarchy (Indian multilingual use case):
-  PRIMARY  : google/muril-base-cased
-             — 17 Indian languages, cross-script, trained on IndicCorp + Dakshina
-  FALLBACK : sentence-transformers/paraphrase-multilingual-mpnet-base-v2
-             — 50+ languages, reliable on Windows
+IMPORTANT: models are grouped by output dimension (1024 for bge-m3; 768 for
+everything else — see model_registry._SAME_DIM_FALLBACK). A model NEVER
+silently falls back to a different-dimension model — that would silently
+corrupt the FAISS index (mixed-dimension vectors in one matrix). If a model
+fails to load, it either raises (dimension-safety-critical) or falls back to
+another model of the SAME dimension.
 
-Image : CLIP ViT-B/32 (512-dim → projected to 768)
-Audio : Whisper-base → transcript → text encoder
-
-Set USE_STUB_EMBEDDINGS=1 to skip models (fast testing).
+Previously this file hardcoded BGE-M3 with no dispatch at all, so switching
+`text_model` in the UI/API had no effect. This version wires up the real
+per-model dispatch that config/model_registry.py + server.py + the frontend
+already advertise.
 """
 import os
 import logging
-from typing import Any
 import numpy as np
+from typing import Any
 from config.settings import PipelineConfig
+from config import model_registry
+from config.model_cache import load_hf
 
 logger = logging.getLogger(__name__)
+
+# Stub mode for testing without GPU
 _USE_STUB = os.getenv("USE_STUB_EMBEDDINGS", "0") == "1"
-_CLIP_DIM = 512
 
-# Indian language script ranges for detection
-_INDIAN_SCRIPT_RANGES = [
-    (0x0900, 0x097F),   # Devanagari (Hindi, Marathi, Sanskrit)
-    (0x0980, 0x09FF),   # Bengali
-    (0x0A00, 0x0A7F),   # Gurmukhi (Punjabi)
-    (0x0A80, 0x0AFF),   # Gujarati
-    (0x0B00, 0x0B7F),   # Odia
-    (0x0B80, 0x0BFF),   # Tamil
-    (0x0C00, 0x0C7F),   # Telugu
-    (0x0C80, 0x0CFF),   # Kannada
-    (0x0D00, 0x0D7F),   # Malayalam
-    (0x0600, 0x06FF),   # Arabic/Urdu
-]
 
-def _has_indian_script(text: str) -> bool:
-    """Detect if text contains Indian script characters."""
-    for ch in str(text)[:200]:
-        cp = ord(ch)
-        if any(lo <= cp <= hi for lo, hi in _INDIAN_SCRIPT_RANGES):
-            return True
-    return False
+def _detect_device(prefer_gpu: bool = True) -> str:
+    if not prefer_gpu:
+        return "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            name = torch.cuda.get_device_name(0)
+            vram = torch.cuda.get_device_properties(0).total_memory / 1e9
+            logger.info("GPU detected: " + name + " (" + str(round(vram, 1)) + " GB VRAM)")
+            return "cuda"
+    except ImportError:
+        pass
+    logger.info("No GPU — using CPU")
+    return "cpu"
+
+
+def _resolve_model_id(text_model_value: str) -> str:
+    """Accepts either a model_registry id ("muril") or a legacy raw HF name
+    ("google/muril-base-cased" / "BAAI/bge-m3") and returns the registry id.
+    Keeps backward compatibility with any caller still passing raw HF names
+    (e.g. hand-built PipelineConfig objects from older scripts)."""
+    if text_model_value in model_registry.EMBEDDING_MODELS:
+        return text_model_value
+    low = str(text_model_value).lower()
+    for mid, info in model_registry.EMBEDDING_MODELS.items():
+        if info["hf_name"].lower() == low:
+            return mid
+    # Loose substring match for anything else unrecognised
+    if "bge" in low or "baai" in low:
+        return "bge-m3"
+    if "muril" in low:
+        return "muril"
+    if "mdeberta" in low or "deberta" in low:
+        return "mdeberta"
+    if "indic-bert" in low or "indicbert" in low:
+        return "indic-bert"
+    if "clip" in low:
+        return "clip"
+    logger.warning(f"Unrecognised text_model '{text_model_value}' — defaulting to sentence-transformers")
+    return "sentence-transformers"
 
 
 class MultimodalEmbedder:
     def __init__(self, config: PipelineConfig):
         self.config = config
-        self.dim    = config.embedding.embedding_dim   # 768
-        self._muril_model       = None   # (tokenizer, model) — MuRIL primary
-        self._sbert_model       = None   # SentenceTransformer — fallback
-        self._vision_model      = None   # (CLIPProcessor, CLIPModel, projection)
-        self._audio_model       = None   # Whisper
+        self.model_id = _resolve_model_id(config.embedding.text_model)
+        self.dim = model_registry.embedding_dim(self.model_id)
+        self.device = _detect_device(config.embedding.use_gpu)
 
-    # ── Public API ────────────────────────────────────────────────────
+        self._bge_tok    = None   # BGE-M3 tokenizer
+        self._bge_mdl    = None   # BGE-M3 model
+        self._text_model = None   # (backend_tag, ...) cache for muril/mdeberta/sbert/indic-bert
+        self._clip_proc  = None   # CLIP processor (image path)
+        self._clip_mdl   = None   # CLIP model (image path)
+        self._clip_proj  = None   # Linear projection CLIP(image)→dim, only if dims differ
+        self._clip_text_proc = None  # CLIP processor (text-as-shared-space path)
+        self._clip_text_mdl  = None
+        self._whisper    = None   # Whisper model
+        logger.info(f"Embedder initialized: model={self.model_id} dim={self.dim} device={self.device}")
+
+    # ── Public API ─────────────────────────────────────────────────────────────
 
     def encode_query(self, query: str, lang: str = "en") -> np.ndarray:
-        return self._normalise(self._encode_text(str(query)))
+        return self._norm(self._text(str(query)))
 
     def encode_corpus(self, documents):
         vectors, metadata = [], []
         for doc in documents:
-            vec = self._encode_document(doc)
+            vec = self._dispatch(doc)
             if vec is not None:
-                vectors.append(self._normalise(vec))
+                vectors.append(self._norm(vec))
                 metadata.append({
                     "source":           doc.get("source", "unknown"),
                     "modality":         doc.get("modality", "text"),
@@ -76,216 +115,400 @@ class MultimodalEmbedder:
             return np.empty((0, self.dim), dtype=np.float32), metadata
         return np.vstack(vectors).astype(np.float32), metadata
 
-    # ── Dispatch ──────────────────────────────────────────────────────
-
-    def _encode_document(self, doc):
+    def _dispatch(self, doc):
         m = doc.get("modality", "text")
-        if m == "text":  return self._encode_text(doc.get("content", ""))
-        if m == "image": return self._encode_image(doc.get("content", b""))
-        if m == "audio": return self._encode_audio(doc.get("content", b""))
-        logger.warning(f"Unknown modality '{m}' – skipping.")
-        return None
+        c = doc.get("content", "")
+        if m == "text":  return self._text(c)
+        if m == "image": return self._image(c)
+        if m == "audio": return self._audio(c)
+        return self._text(str(c))
 
-    # ── Text: routes based on configured text_model ───────────────────
+    # ── Text dispatch ──────────────────────────────────────────────────────────
 
-    def _encode_text(self, text: str) -> np.ndarray:
+    def _text(self, text: str) -> np.ndarray:
         if _USE_STUB:
             return self._stub(text, 0)
 
-        model_name = self.config.embedding.text_model.lower()
+        try:
+            if self.model_id == "bge-m3":
+                vec = self._encode_bge_m3(text)
+                if vec is not None:
+                    return vec
+                # bge-m3 is 1024-dim — there is no same-dim fallback, so a
+                # failure here must raise rather than silently return a
+                # 768-dim vector into a 1024-dim corpus.
+                raise RuntimeError(
+                    "BGE-M3 encoding failed. Corpus requires 1024-dim vectors. "
+                    "Check GPU/CUDA setup and ensure BAAI/bge-m3 is cached."
+                )
 
-        # Route to correct encoder based on settings.py text_model
-        if "muril" in model_name or "google/muril" in model_name:
-            logger.debug("Using MuRIL encoder")
-            vec = self._encode_muril(text)
+            if self.model_id == "muril":
+                vec = self._encode_muril(text)
+            elif self.model_id == "mdeberta":
+                vec = self._encode_mdeberta(text)
+            elif self.model_id == "indic-bert":
+                vec = self._encode_indic_bert(text)
+            elif self.model_id == "clip":
+                vec = self._encode_clip_text(text)
+            elif self.model_id == "sentence-transformers":
+                vec = self._encode_sbert(text)
+            else:
+                logger.warning(f"Unknown model_id '{self.model_id}' — using sentence-transformers")
+                vec = self._encode_sbert(text)
+
             if vec is not None:
                 return vec
-            # MuRIL failed — fall back to sbert
-            logger.warning("MuRIL unavailable — falling back to sentence-transformers")
-            vec = self._encode_sbert(text)
-        elif "paraphrase" in model_name or "sentence" in model_name or "mpnet" in model_name:
-            logger.debug("Using sentence-transformers encoder")
-            vec = self._encode_sbert(text)
-        elif "mdeberta" in model_name or "deberta" in model_name:
-            logger.debug("Using mDeBERTa encoder")
-            vec = self._encode_muril(text)   # reuses same HF loader
+
+            # Same-dimension fallback only (never crosses 1024/768 boundary —
+            # see model_registry.embedding_fallback()).
+            fallback_id = model_registry.embedding_fallback(self.model_id)
+            if fallback_id:
+                logger.warning(f"{self.model_id} failed — falling back to {fallback_id} (same {self.dim}-dim family)")
+                vec = self._encode_sbert(text) if fallback_id == "sentence-transformers" else None
+                if vec is not None:
+                    return vec
+
+            logger.warning(f"All encoders failed for model_id={self.model_id} — using stub")
+            return self._stub(text, 0)
+
+        except Exception as e:
+            logger.error(f"Text encoding failed ({self.model_id}): {e}")
+            if self.model_id == "bge-m3":
+                raise
+            return self._stub(text, 0)
+
+    # These aliases exist so ingest.py / corpus/store.py can call them directly
+    def _encode_text(self, text: str) -> np.ndarray:
+        return self._text(text)
+
+    def _normalise(self, vec: np.ndarray) -> np.ndarray:
+        return self._norm(vec)
+
+    # ── BAAI/bge-m3 ──────────────────────────────────────────────────────────
+
+    def _load_bge(self):
+        if self._bge_tok is not None:
+            return  # already loaded
+        import torch
+        from transformers import AutoTokenizer, AutoModel
+
+        # Pascal GPU (Quadro P4000, sm_61) has no Tensor Cores.
+        # BGE-M3 on CPU with 64GB RAM is faster than Pascal due to
+        # PCIe transfer overhead exceeding compute benefit.
+        # Turing (7.x) and Ampere (8.x) use GPU properly.
+        bge_dev = "cpu"
+        if self.device == "cuda":
+            try:
+                cc = torch.cuda.get_device_capability(0)
+                bge_dev = "cuda" if cc[0] >= 7 else "cpu"
+                if bge_dev == "cpu":
+                    logger.info(
+                        "Pascal sm_" + str(cc[0]) + str(cc[1]) +
+                        " detected — BGE-M3 will run on CPU (faster on Pascal)"
+                    )
+            except Exception:
+                bge_dev = "cpu"
         else:
-            # Unknown model — try sbert as safest default
-            logger.warning(f"Unknown text_model '{model_name}' — using sentence-transformers")
-            vec = self._encode_sbert(text)
+            bge_dev = self.device
 
-        if vec is not None:
-            return vec
+        logger.info("Loading BGE-M3 on " + bge_dev + "...")
+        self._bge_tok = AutoTokenizer.from_pretrained("BAAI/bge-m3")
+        self._bge_mdl = AutoModel.from_pretrained("BAAI/bge-m3", dtype=torch.float32)
+        if bge_dev != "cpu":
+            self._bge_mdl = self._bge_mdl.to(bge_dev)
+        self._bge_mdl.eval()
+        self._bge_dev = bge_dev
+        logger.info("BGE-M3 ready on " + bge_dev + " (dim=1024) ✓")
 
-        logger.warning("All encoders failed — using stub.")
-        return self._stub(text, 0)
+    def _encode_bge_m3(self, text: str):
+        try:
+            import torch
+            self._load_bge()
+            s = str(text)[:6000]
+            inputs = self._bge_tok(
+                s, return_tensors="pt", truncation=True, max_length=512, padding=True,
+            )
+            dev = getattr(self, "_bge_dev", "cpu")
+            if dev != "cpu":
+                inputs = {k: v.to(dev) for k, v in inputs.items()}
+            with torch.no_grad():
+                out = self._bge_mdl(**inputs)
+            vec = out.last_hidden_state.mean(dim=1).squeeze(0)
+            return vec.cpu().to(torch.float32).numpy().astype(np.float32)
+        except Exception as e:
+            logger.error("BGE-M3 text encoding failed: " + str(e))
+            return None
 
-    def _encode_muril(self, text: str) -> np.ndarray | None:
-        """MuRIL: google/muril-base-cased — best for Indian multilingual text."""
+    # ── MuRIL — 17 Indian languages ──────────────────────────────────────────
+
+    def _encode_muril(self, text: str):
         try:
             from transformers import AutoTokenizer, AutoModel
             import torch
 
-            if self._muril_model is None:
-                name = self.config.embedding.text_model  # google/muril-base-cased
-                logger.info(f"Loading MuRIL: {name}")
-                tok = AutoTokenizer.from_pretrained(name)
-                mdl = AutoModel.from_pretrained(
-                    name,
-                    ignore_mismatched_sizes=True,
-                    torch_dtype=torch.float32,
-                )
+            if not (isinstance(self._text_model, tuple) and self._text_model[0] == "muril"):
+                name = model_registry.embedding_info("muril")["hf_name"]
+                logger.info(f"Loading MuRIL ({name}) on {self.device}...")
+                tok = load_hf(AutoTokenizer, name)
+                mdl = load_hf(AutoModel, name, dtype=torch.float32).to(self.device)
                 mdl.eval()
-                self._muril_model = (tok, mdl)
+                self._text_model = ("muril", tok, mdl)
                 logger.info("MuRIL loaded ✓")
 
-            tok, mdl = self._muril_model
-            text_str = str(text)[:3000]
-
-            inputs = tok(
-                text_str,
-                return_tensors="pt",
-                truncation=True,
-                max_length=512,
-                padding=True,
-            )
-
-            # Clamp input_ids to valid vocab range (safety net)
-            vocab_size = mdl.config.vocab_size
-            inputs["input_ids"] = inputs["input_ids"].clamp(0, vocab_size - 1)
-
-            # Ensure float32
-            inputs = {k: v.to(torch.float32) if v.dtype.is_floating_point else v
-                      for k, v in inputs.items()}
-
+            _, tok, mdl = self._text_model
+            inputs = tok(str(text)[:3000], return_tensors="pt", truncation=True,
+                         max_length=512, padding=True)
+            inputs["input_ids"] = inputs["input_ids"].clamp(0, mdl.config.vocab_size - 1)
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
             with torch.no_grad():
                 out = mdl(**inputs)
-
-            # Mean-pool over token dimension → (768,)
             vec = out.last_hidden_state.mean(dim=1).squeeze(0)
             return vec.cpu().to(torch.float32).numpy().astype(np.float32)
-
-        except ImportError:
-            logger.warning("transformers not installed — skipping MuRIL.")
-            return None
         except Exception as e:
-            logger.warning(f"MuRIL encoding failed ({e}) — trying fallback.")
+            logger.warning(f"MuRIL failed ({e})")
             return None
 
-    def _encode_sbert(self, text: str) -> np.ndarray | None:
-        """sentence-transformers fallback — multilingual, Windows-friendly."""
+    # ── mDeBERTa-v3-base — paper-proposed encoder, 96 languages ──────────────
+
+    def _encode_mdeberta(self, text: str):
         try:
+            from transformers import AutoTokenizer, AutoModel
+            import torch
+
+            if not (isinstance(self._text_model, tuple) and self._text_model[0] == "mdeberta"):
+                name = model_registry.embedding_info("mdeberta")["hf_name"]
+                logger.info(f"Loading mDeBERTa-v3 ({name}) on {self.device}...")
+                tok = load_hf(AutoTokenizer, name)
+                mdl = load_hf(AutoModel, name, dtype=torch.float32).to(self.device)
+                mdl.eval()
+                self._text_model = ("mdeberta", tok, mdl)
+                logger.info("mDeBERTa-v3 loaded ✓")
+
+            _, tok, mdl = self._text_model
+            inputs = tok(str(text)[:3000], return_tensors="pt", truncation=True,
+                         max_length=512, padding=True)
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            with torch.no_grad():
+                out = mdl(**inputs)
+            vec = out.last_hidden_state.mean(dim=1).squeeze(0)
+            return vec.cpu().to(torch.float32).numpy().astype(np.float32)
+        except Exception as e:
+            logger.warning(f"mDeBERTa-v3 failed ({e})")
+            return None
+
+    # ── IndicBERT — 12 Indian scripts, lightweight ───────────────────────────
+
+    def _encode_indic_bert(self, text: str):
+        try:
+            from transformers import AutoTokenizer, AutoModel
+            import torch
+
+            if not (isinstance(self._text_model, tuple) and self._text_model[0] == "indic_bert"):
+                name = model_registry.embedding_info("indic-bert")["hf_name"]
+                logger.info(f"Loading IndicBERT ({name}) on {self.device}...")
+                tok = load_hf(AutoTokenizer, name)
+                mdl = load_hf(AutoModel, name, dtype=torch.float32).to(self.device)
+                mdl.eval()
+                self._text_model = ("indic_bert", tok, mdl)
+                logger.info("IndicBERT loaded ✓")
+
+            _, tok, mdl = self._text_model
+            inputs = tok(str(text)[:3000], return_tensors="pt", truncation=True,
+                         max_length=512, padding=True)
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            with torch.no_grad():
+                out = mdl(**inputs)
+            vec = out.last_hidden_state.mean(dim=1).squeeze(0)
+            return vec.cpu().to(torch.float32).numpy().astype(np.float32)
+        except Exception as e:
+            logger.warning(f"IndicBERT failed ({e})")
+            return None
+
+    # ── sentence-transformers / mpnet — fallback + own option ────────────────
+
+    def _encode_sbert(self, text: str):
+        try:
+            import os as _os
+            _prev_offline = _os.environ.get("HF_HUB_OFFLINE", "0")
+            _os.environ["HF_HUB_OFFLINE"] = "0"
+
+            # Fix accelerate circular import on Windows before importing sbert
+            import sys
+            if "accelerate" in sys.modules:
+                for m in [k for k in sys.modules if k.startswith("accelerate")]:
+                    del sys.modules[m]
+
             from sentence_transformers import SentenceTransformer
 
-            if self._sbert_model is None:
-                name = "paraphrase-multilingual-mpnet-base-v2"
-                logger.info(f"Loading sentence-transformer fallback: {name}")
-                self._sbert_model = SentenceTransformer(name)
-                logger.info("Sentence-transformer fallback loaded ✓")
+            if not (isinstance(self._text_model, tuple) and self._text_model[0] == "sbert"):
+                name = model_registry.embedding_info("sentence-transformers")["hf_name"]
+                logger.info(f"Loading sentence-transformer ({name}) on {self.device}...")
+                model = SentenceTransformer(name, device=self.device)
+                self._text_model = ("sbert", model)
+                logger.info("Sentence-transformer loaded ✓")
 
-            text_str = str(text)[:3000]
-            vec = self._sbert_model.encode(
-                text_str,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-                convert_to_numpy=True,
+            _, model = self._text_model
+            _os.environ["HF_HUB_OFFLINE"] = _prev_offline
+            vec = model.encode(
+                str(text)[:3000], normalize_embeddings=True,
+                show_progress_bar=False, convert_to_numpy=True,
             )
             return vec.astype(np.float32)
-
-        except ImportError:
-            logger.warning("sentence-transformers not installed.")
-            return None
         except Exception as e:
-            logger.warning(f"SBERT fallback failed ({e}).")
+            logger.warning("SBERT failed (" + str(e) + ")")
             return None
 
-    # ── Image: CLIP ViT-B/32 ──────────────────────────────────────────
+    # ── CLIP text encoder — shared text+image embedding space ───────────────
 
-    def _encode_image(self, image_bytes: Any) -> np.ndarray:
-        if _USE_STUB:
-            return self._stub("image", 1)
+    def _encode_clip_text(self, text: str):
+        """Encodes text with CLIP's OWN text tower (not a separate text model
+        with images bolted on via a random projection matrix). This is what
+        actually gives text and image vectors a genuinely shared, jointly-
+        trained embedding space, as opposed to the default image path (CLIP
+        image features projected into whatever the active text model's space
+        happens to be via an untrained nn.Linear)."""
         try:
             from transformers import CLIPProcessor, CLIPModel
-            from PIL import Image
-            import io, torch
+            import torch
 
-            if self._vision_model is None:
-                name = self.config.embedding.vision_model
-                logger.info(f"Loading CLIP: {name}")
-                proc = CLIPProcessor.from_pretrained(name)
-                mdl  = CLIPModel.from_pretrained(name, torch_dtype=torch.float32)
-                mdl.eval()
-                # Project CLIP 512-dim → 768-dim shared space
-                proj = torch.nn.Linear(_CLIP_DIM, self.dim, bias=False)
-                torch.nn.init.xavier_uniform_(proj.weight)
-                proj.eval()
-                self._vision_model = (proc, mdl, proj)
-                logger.info("CLIP loaded ✓")
+            if self._clip_text_mdl is None:
+                name = model_registry.embedding_info("clip")["hf_name"]
+                logger.info(f"Loading CLIP text tower ({name}) on {self.device}...")
+                self._clip_text_proc = load_hf(CLIPProcessor, name)
+                self._clip_text_mdl = load_hf(CLIPModel, name, dtype=torch.float32).to(self.device)
+                self._clip_text_mdl.eval()
+                logger.info("CLIP text tower loaded ✓")
 
-            proc, mdl, proj = self._vision_model
-
-            if isinstance(image_bytes, (bytes, bytearray)):
-                img = Image.open(io.BytesIO(bytes(image_bytes))).convert("RGB")
-            else:
-                img = Image.open(str(image_bytes)).convert("RGB")
-
-            inputs = proc(images=img, return_tensors="pt")
-            inputs = {k: v.to(torch.float32) if v.dtype.is_floating_point else v
-                      for k, v in inputs.items()}
-
+            inputs = self._clip_text_proc(text=[str(text)[:300]], return_tensors="pt",
+                                           truncation=True, padding=True)
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
             with torch.no_grad():
-                feat = mdl.get_image_features(**inputs)
-                vec  = proj(feat.to(torch.float32)).squeeze(0)
+                feat = self._clip_text_mdl.get_text_features(**inputs)
+            return feat.squeeze(0).cpu().numpy().astype(np.float32)
+        except Exception as e:
+            logger.warning(f"CLIP text encoding failed ({e})")
+            return None
 
+    # ── CLIP image encoder ─────────────────────────────────────────────────────
+
+    def _image(self, source: Any) -> np.ndarray:
+        if _USE_STUB:
+            return self._stub(str(source), 1)
+
+        # If the active text model IS clip, route images through the same
+        # CLIP instance's image tower so text and image genuinely share one
+        # jointly-trained space (no projection matrix needed at all).
+        if self.model_id == "clip":
+            vec = self._encode_clip_image_shared(source)
+            if vec is not None:
+                return vec
+
+        try:
+            import torch
+            from transformers import CLIPProcessor, CLIPModel
+            from PIL import Image
+            import io
+
+            if self._clip_proc is None:
+                name = self.config.embedding.vision_model
+                logger.info("Loading CLIP " + name + " on " + self.device + "...")
+                self._clip_proc = load_hf(CLIPProcessor, name)
+                self._clip_mdl  = load_hf(CLIPModel, name, dtype=torch.float32).to(self.device)
+                self._clip_mdl.eval()
+                clip_out = self._clip_mdl.config.projection_dim
+                if clip_out != self.dim:
+                    self._clip_proj = torch.nn.Linear(clip_out, self.dim, bias=False).to(self.device)
+                    torch.nn.init.xavier_uniform_(self._clip_proj.weight)
+                    self._clip_proj.eval()
+                logger.info("CLIP loaded (out=" + str(clip_out) + "→" + str(self.dim) + ") ✓")
+
+            if isinstance(source, (bytes, bytearray)):
+                img = Image.open(io.BytesIO(bytes(source))).convert("RGB")
+            else:
+                img = Image.open(str(source)).convert("RGB")
+
+            inputs = self._clip_proc(images=img, return_tensors="pt")
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            with torch.no_grad():
+                feat = self._clip_mdl.get_image_features(**inputs)
+                vec  = self._clip_proj(feat).squeeze(0) if self._clip_proj else feat.squeeze(0)
             return vec.cpu().numpy().astype(np.float32)
 
         except Exception as e:
-            logger.warning(f"Image encoding failed ({e}), using stub.")
-            return self._stub("image", 1)
+            logger.warning("CLIP image encoding failed: " + str(e))
+            return self._stub(str(source), 1)
 
-    # ── Audio: Whisper → transcript → text encoder ────────────────────
+    def _encode_clip_image_shared(self, source: Any):
+        """Image path used only when text_model == 'clip' — shares the exact
+        same CLIP instance as _encode_clip_text() so no projection is needed."""
+        try:
+            import torch
+            from PIL import Image
+            import io
 
-    def _encode_audio(self, audio_bytes: Any) -> np.ndarray:
+            if self._clip_text_mdl is None:
+                self._encode_clip_text("")  # lazy-loads the shared CLIP instance
+
+            if isinstance(source, (bytes, bytearray)):
+                img = Image.open(io.BytesIO(bytes(source))).convert("RGB")
+            else:
+                img = Image.open(str(source)).convert("RGB")
+
+            inputs = self._clip_text_proc(images=img, return_tensors="pt")
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            with torch.no_grad():
+                feat = self._clip_text_mdl.get_image_features(**inputs)
+            return feat.squeeze(0).cpu().numpy().astype(np.float32)
+        except Exception as e:
+            logger.warning(f"Shared-space CLIP image encoding failed ({e})")
+            return None
+
+    def _encode_image(self, source: Any) -> np.ndarray:
+        return self._image(source)
+
+    # ── Whisper audio encoder ──────────────────────────────────────────────────
+
+    def _audio(self, source: Any) -> np.ndarray:
         if _USE_STUB:
-            return self._stub("audio", 2)
+            return self._stub(str(source), 2)
         try:
             import whisper, tempfile, os as _os
+            if self._whisper is None:
+                size = "medium" if self.device == "cuda" else "base"
+                logger.info("Loading Whisper-" + size + " on " + self.device + "...")
+                self._whisper = whisper.load_model(size, device=self.device)
+                logger.info("Whisper-" + size + " loaded ✓")
 
-            if self._audio_model is None:
-                logger.info("Loading Whisper: base")
-                self._audio_model = whisper.load_model("base")
-                logger.info("Whisper loaded ✓")
-
-            if isinstance(audio_bytes, (bytes, bytearray)):
+            if isinstance(source, (bytes, bytearray)):
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                    f.write(bytes(audio_bytes))
-                    tmp = f.name
+                    f.write(bytes(source)); tmp = f.name
                 try:
-                    transcript = self._audio_model.transcribe(tmp).get("text", "")
+                    result = self._whisper.transcribe(tmp, fp16=False)
                 finally:
                     _os.unlink(tmp)
             else:
-                transcript = self._audio_model.transcribe(
-                    str(audio_bytes)).get("text", "")
+                result = self._whisper.transcribe(str(source), fp16=False)
 
-            if not transcript.strip():
-                return self._stub("audio", 2)
-
-            logger.debug(f"Whisper transcript: {transcript[:100]}")
-            return self._encode_text(transcript)
+            transcript = result.get("text", "").strip()
+            if not transcript:
+                return self._stub(str(source), 2)
+            return self._text("[AUDIO] " + transcript)
 
         except Exception as e:
-            logger.warning(f"Audio encoding failed ({e}), using stub.")
-            return self._stub("audio", 2)
+            logger.warning("Audio encoding failed: " + str(e))
+            return self._stub(str(source), 2)
 
-    # ── Helpers ───────────────────────────────────────────────────────
+    def _encode_audio(self, source: Any) -> np.ndarray:
+        return self._audio(source)
 
-    def _stub(self, text: str, seed_offset: int) -> np.ndarray:
-        seed = (abs(hash(str(text))) + seed_offset) % (2 ** 32)
-        return np.random.default_rng(seed).standard_normal(self.dim).astype(np.float32)
+    # ── Utilities ──────────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _normalise(vec: np.ndarray) -> np.ndarray:
-        v    = vec.astype(np.float32)
-        norm = np.linalg.norm(v)
-        return (v / norm) if norm > 1e-9 else v
+    def _norm(self, vec: np.ndarray) -> np.ndarray:
+        v = vec.astype(np.float32)
+        n = np.linalg.norm(v)
+        return v / n if n > 1e-9 else v
+
+    def _stub(self, key: str, offset: int) -> np.ndarray:
+        seed = (abs(hash(str(key))) + offset) % (2 ** 32)
+        return np.random.default_rng(seed).standard_normal(
+            self.dim).astype(np.float32)

@@ -38,9 +38,26 @@ export const api = {
   // Pipeline
   run:             (payload)  => request("POST",   "/run", payload),
   // Models
-  getModelConfig:  ()         => request("GET",    "/models/config"),
+  getModelConfig:      ()               => request("GET",  "/models/config"),
+  getActiveModels:     ()               => request("GET",  "/models/active"),
+  switchEmbeddingModel:(embedding_model)=> request("POST", "/models/embedding/switch", { embedding_model }),
+  getModelJob:         (jobId)          => request("GET",  `/models/jobs/${jobId}`),
   // Report
-  generateReport:  (payload)  => request("POST",   "/report/generate", payload),
+  generateReport: async (payload) => {
+    // Sanitise payload — remove non-serialisable values, ensure required fields
+    const safe = {
+      query:       String(payload.query || ""),
+      response:    String(payload.response || ""),
+      metrics:     payload.metrics     || {},
+      token_stats: payload.token_stats || {},
+      graph_stats: payload.graph_stats || {},
+      latency_ms:  Number(payload.latency_ms  || 0),
+      corpus_size: Number(payload.corpus_size || 0),
+      config:      payload.config      || {},
+      result:      payload.result      || {},
+    };
+    return request("POST", "/report/generate", safe);
+  },
   // Ingest
   ingestFile:      (payload)  => request("POST",   "/ingest/file", payload),
   ingestFolder:    (payload)  => request("POST",   "/ingest/folder", payload),
@@ -73,6 +90,8 @@ export function runStream(payload, onStage, onDone, onError) {
     const decoder = new TextDecoder();
     let buf = "";
 
+    let gotDone = false;
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -85,6 +104,7 @@ export function runStream(payload, onStage, onDone, onError) {
         try {
           const msg = JSON.parse(line);
           if (msg.stage === "done") {
+            gotDone = true;
             try {
               const result = typeof msg.message === "string"
                 ? JSON.parse(msg.message)
@@ -94,6 +114,7 @@ export function runStream(payload, onStage, onDone, onError) {
               onError(new Error("Failed to parse result: " + parseErr.message));
             }
           } else if (msg.stage === "error") {
+            gotDone = true;
             onError(new Error(msg.message));
           } else {
             onStage(msg);
@@ -101,8 +122,17 @@ export function runStream(payload, onStage, onDone, onError) {
         } catch (_) {}
       }
     }
+
+    // Stream ended without a done/error message (network timeout or server drop)
+    if (!gotDone) {
+      onError(new Error(
+        "Pipeline stream ended unexpectedly. " +
+        "The server may still be processing — try again."
+      ));
+    }
   }).catch(e => {
-    if (e.name !== "AbortError") onError(e);
+    if (e.name !== "AbortError")
+      onError(new Error("Network error: " + e.message));
   });
 
   return () => ctrl.abort();

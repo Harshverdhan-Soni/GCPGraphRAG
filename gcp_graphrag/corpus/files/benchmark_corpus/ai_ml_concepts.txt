@@ -1,0 +1,54 @@
+
+ARTIFICIAL INTELLIGENCE AND MACHINE LEARNING — CORE CONCEPTS
+
+WHAT IS MACHINE LEARNING?
+Machine learning (ML) is a subset of artificial intelligence where systems learn
+from data to improve performance without being explicitly programmed. The system
+identifies patterns in training data and applies them to make predictions on new data.
+
+THREE MAIN TYPES:
+1. SUPERVISED LEARNING: Trained on labeled data (input-output pairs).
+   Examples: Image classification, spam detection, price prediction.
+   Algorithms: Linear regression, decision trees, neural networks, SVM.
+
+2. UNSUPERVISED LEARNING: Finds hidden patterns in unlabeled data.
+   Examples: Customer segmentation, anomaly detection, topic modeling.
+   Algorithms: K-means clustering, DBSCAN, PCA, autoencoders.
+
+3. REINFORCEMENT LEARNING: Agent learns by interacting with environment.
+   Examples: Game playing, robotics, autonomous vehicles.
+   Algorithms: Q-learning, PPO, A3C, DDPG.
+
+DEEP LEARNING:
+Neural networks with multiple hidden layers. Particularly effective for:
+- Computer vision: CNNs for image recognition and object detection
+- Natural language: Transformers, BERT, GPT for text understanding
+- Speech: RNNs, Wav2Vec for audio processing
+- Multimodal: CLIP for joint image-text understanding
+
+LARGE LANGUAGE MODELS (LLMs):
+GPT-4, LLaMA, Mistral, Phi3 — trained on vast text corpora.
+Use transformer architecture with self-attention mechanisms.
+Capable of: text generation, summarization, translation, Q&A, coding.
+
+RETRIEVAL-AUGMENTED GENERATION (RAG):
+Combines LLMs with external knowledge bases.
+Process: Query → Retrieve relevant documents → Generate grounded response.
+Reduces hallucination by grounding answers in retrieved evidence.
+GCP (Graph Context Pruning) improves RAG by using graph structure to select
+the most relevant evidence chunks within a token budget.
+
+EVALUATION METRICS:
+- F1 Score: Harmonic mean of precision and recall
+- ROUGE-L: Longest common subsequence similarity
+- BLEU: N-gram overlap for translation quality
+- Perplexity: Measure of language model uncertainty
+- Faithfulness: Whether response is grounded in evidence
+- Context Relevance: Whether retrieved chunks answer the query
+
+INDIAN AI INITIATIVES:
+- INDIAai: National AI Portal by MeitY
+- CDAC: Centre for Development of Advanced Computing
+- AI for Agriculture: Smart irrigation and crop disease detection
+- DigiYatra: AI-powered facial recognition at airports
+- Ayushman Bharat Digital Mission: AI in healthcare records

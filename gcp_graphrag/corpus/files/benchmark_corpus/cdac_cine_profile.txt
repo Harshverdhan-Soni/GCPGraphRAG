@@ -1,0 +1,57 @@
+
+CDAC CINE — CENTRE FOR DEVELOPMENT OF ADVANCED COMPUTING
+CENTRE IN NORTHEAST (CINE), GUWAHATI
+
+OVERVIEW:
+CDAC CINE is a premier R&D institution under the Ministry of Electronics
+and Information Technology (MeitY), Government of India. Established to
+bring advanced computing capabilities to Northeast India.
+
+LOCATION:
+IIT Guwahati Research Park, 5th Floor, North Guwahati, Assam 781039.
+Contact: +91-361-XXXXXXX | Email: contact@cdac.in
+
+KEY RESEARCH AREAS:
+1. Quantum Computing and Quantum AI
+   - Quantum algorithms for optimization problems
+   - Quantum machine learning research
+   - Quantum cryptography for cybersecurity
+
+2. Artificial Intelligence and Machine Learning
+   - Natural language processing for Indian languages
+   - Computer vision for agricultural applications
+   - AI-powered medical diagnostic tools
+
+3. Biometrics and Security
+   - Multi-modal biometric systems (fingerprint + iris + face)
+   - Aadhaar-based biometric authentication
+   - Anti-spoofing techniques
+
+4. IoT and Edge Computing
+   - Smart city sensor networks
+   - Industrial IoT for manufacturing
+   - Edge AI for real-time processing
+
+5. High Performance Computing
+   - PARAM series supercomputers
+   - Distributed computing infrastructure
+   - Cloud HPC services for research
+
+STAFF:
+Technical Assistants, Senior Technical Assistants, Scientists, and Engineers
+work across all departments. Harshverdhan Soni is Technical Assistant in the
+Quantum & AI department, contact: 6000398339, harshverdhans@cdac.in
+
+COLLABORATION:
+IIT Guwahati, NIT Silchar, Tezpur University, IITG Research Park partners.
+International collaborations with CERN, MIT CSAIL, and Fraunhofer Institute.
+
+TRAINING PROGRAMS:
+- Advanced Computing for professionals
+- AI/ML workshops for government employees
+- Quantum computing certification courses
+- Cybersecurity training programs
+
+OUTPUT:
+Over 200 research papers published. 15+ patents filed.
+Software products: ParamDrishti (surveillance AI), BharatSpeech (Indian language ASR).

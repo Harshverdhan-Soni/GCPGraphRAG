@@ -1,0 +1,46 @@
+
+GRAPH NEURAL NETWORKS — THEORY AND APPLICATIONS
+
+INTRODUCTION:
+Graph Neural Networks (GNNs) extend deep learning to graph-structured data.
+Unlike CNNs or RNNs that work on grids or sequences, GNNs operate on nodes
+and edges with arbitrary connections.
+
+GRAPH COMPONENTS:
+- Nodes (vertices): Represent entities (people, documents, molecules)
+- Edges: Represent relationships between entities
+- Node features: Vector representations of node attributes
+- Edge weights: Strength or type of relationships
+
+GRAPH ATTENTION NETWORKS (GAT):
+GAT uses attention mechanisms to weight the importance of neighboring nodes.
+Formula: h_i = σ(Σ α_ij W h_j) where α_ij are attention coefficients.
+Multi-head attention aggregates from multiple representation subspaces.
+Used in GCP-GraphRAG to assign importance scores to evidence nodes.
+
+GCP — GRAPH CONTEXT PRUNING:
+Novel technique for RAG systems. Creates an evidence graph where:
+- Nodes = retrieved document chunks
+- Edges = semantic similarity between chunks
+- GAT propagates importance scores across the graph
+- Greedy knapsack pruner selects top evidence within token budget
+
+PRUNING ALGORITHM:
+Utility of node i = w_rel × relevance(i) + w_coh × coherence(i) + w_prov × provenance(i)
+Budget constraint: Σ tokens(selected) ≤ context_window_size
+Greedy selection: Sort by utility, add until budget exhausted
+Token reduction: Typically achieves 60-80% context reduction
+
+APPLICATIONS:
+- Social network analysis: Fraud detection, community detection
+- Molecular property prediction: Drug discovery
+- Knowledge graph completion: Fact inference
+- Traffic forecasting: Urban mobility prediction
+- Recommendation systems: Collaborative filtering
+- Document understanding: Citation networks
+
+INDIAN RESEARCH IN GNNs:
+- IISc Bangalore: GNN for materials science
+- IIT Bombay: Social network GNNs for misinformation detection
+- TCS Research: Knowledge graphs for enterprise AI
+- CDAC: GNN-based RAG for Indian language documents

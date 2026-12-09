@@ -6,7 +6,8 @@ import GraphCanvas from "./components/GraphCanvas";
 import CorpusManager from "./components/CorpusManager";
 import IngestMonitor from "./components/IngestMonitor";
 import GenerationProgress from "./components/GenerationProgress";
-import ReportModal from "./components/ReportModal";
+import ReportModal     from "./components/ReportModal";
+import BenchmarkPanel from "./components/BenchmarkPanel";
 import "./App.css";
 
 // ── Pipeline stages ──────────────────────────────────────────────────────────
@@ -22,12 +23,21 @@ const STAGES = [
 const STAGE_DELAYS_MS = [0, 300, 600, 900, 1200, 1500];
 
 const DEFAULT_CONFIG = {
-  relevance_weight: 0.5,
-  coherence_weight: 0.3,
-  provenance_weight: 0.2,
+  // 4-component utility weights α, β, γ, δ (must sum to 1)
+  relevance_weight:  0.35,
+  coherence_weight:  0.25,
+  provenance_weight: 0.15,
+  diversity_weight:  0.25,    // δ — Diversity/Coverage D(S) — NEW
+  // Algorithm 1 control
+  density_floor:     0.01,    // ε — marginal-density stopping rule
+  seed_enum_size:    1,       // c — seed enumeration size
+  // Retrieval
   top_k: 8,
   faiss_index_type: "flat",
+  // Graph construction
   edge_threshold: 0.4,
+  cross_lingual_threshold: 0.35,   // τ_x — 4th edge type
+  // PA-HGAT
   num_gat_layers: 2,
   num_heads: 4,
   solver: "greedy",
@@ -41,8 +51,11 @@ function fmt(n, d = 3) { return typeof n === "number" ? (n * 100).toFixed(1) + "
 
 // ── Main component ────────────────────────────────────────────────────────────
 export default function App() {
-  const [query, setQuery] = useState("What are the drone regulations in India in 2023?");
-  const [lang, setLang] = useState("en");
+  const [query,      setQuery]      = useState("What are the drone regulations in India in 2023?");
+  const [lang,       setLang]       = useState("en");
+  const [recording,  setRecording]  = useState(false);
+  const [ttsPlaying, setTtsPlaying] = useState(false);
+  const mediaRecRef = useRef(null);
   const [config, setConfig] = useState(DEFAULT_CONFIG);
   const [running, setRunning] = useState(false);
   const [activeStage, setActiveStage] = useState(-1);
@@ -70,7 +83,8 @@ export default function App() {
   });
   const [embeddingModel, setEmbeddingModel] = useState("sentence-transformers");
   const [generatorModel, setGeneratorModel] = useState("phi3:mini");
-  const [showReport, setShowReport] = useState(false);
+  const [showReport,    setShowReport]    = useState(false);
+  const [showBenchmark, setShowBenchmark] = useState(false);
   const [genStage, setGenStage] = useState(-1);
   const [showCorpus, setShowCorpus] = useState(false);
   const [corpusSize, setCorpusSize] = useState(8);
@@ -104,6 +118,120 @@ export default function App() {
   const resetConfig = useCallback(() => {
     setConfig(DEFAULT_CONFIG);
   }, []);
+
+  // ── Voice Input ──────────────────────────────────────────────────────────
+  async function startRecording() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mr     = new MediaRecorder(stream, { mimeType: "audio/webm" });
+      mediaRecRef.current = mr;
+      const chunks = [];
+      mr.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+      mr.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        setRecording(false);
+        const blob = new Blob(chunks, { type: "audio/webm" });
+        const fd   = new FormData();
+        fd.append("file", blob, "voice.webm");
+        fd.append("lang", lang);
+        try {
+          const res  = await fetch("http://localhost:8000/transcribe", { method: "POST", body: fd });
+          if (res.ok) { const d = await res.json(); if (d.text) { setQuery(d.text); setError(null); } }
+          else          _browserSpeech();
+        } catch (err) {
+      // Mic access denied — try browser speech API
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        setError("Microphone blocked. Click the 🔒 icon in address bar → allow microphone.");
+        setRecording(false);
+      } else {
+        _browserSpeech();
+      }
+    }
+      };
+      mr.start();
+      setRecording(true);
+    } catch (err) {
+      // Mic access denied — try browser speech API
+      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+        setError("Microphone blocked. Click the 🔒 icon in address bar → allow microphone.");
+        setRecording(false);
+      } else {
+        _browserSpeech();
+      }
+    }
+  }
+
+  function stopRecording() {
+    if (mediaRecRef.current && mediaRecRef.current.state !== "inactive")
+      mediaRecRef.current.stop();
+    setRecording(false);
+  }
+
+  // Handle audio file uploaded via <input type="file" capture="microphone">
+  async function handleAudioFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRecording(true);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      fd.append("lang", lang);
+      const res = await fetch("http://localhost:8000/transcribe", {
+        method: "POST", body: fd
+      });
+      if (res.ok) {
+        const d = await res.json();
+        if (d.text) {
+          setQuery(d.text);
+          setError(null);
+        } else {
+          setError("No speech detected in audio file.");
+        }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setError("Transcription failed: " + (err.detail || res.statusText));
+      }
+    } catch (ex) {
+      setError("Could not reach transcription server: " + ex.message);
+    } finally {
+      setRecording(false);
+      // Reset file input so same file can be re-selected
+      e.target.value = "";
+    }
+  }
+
+  function _browserSpeech() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { setError("Speech recognition not supported in this browser. Use Chrome/Edge or type your query."); return; }
+    const sr = new SR();
+    sr.lang  = lang === "hi" ? "hi-IN" : lang === "ta" ? "ta-IN" :
+               lang === "te" ? "te-IN" : lang === "bn" ? "bn-IN" : "en-US";
+    sr.continuous = false; sr.interimResults = false;
+    sr.onresult = e => setQuery(e.results[0][0].transcript);
+    sr.onerror  = () => { setRecording(false); setError("Microphone access denied. Please allow mic permissions or type your query."); };
+    sr.onend    = () => setRecording(false);
+    sr.start(); setRecording(true);
+  }
+
+  // ── Text-to-Speech ───────────────────────────────────────────────────────
+  function speakResponse(text) {
+    if (!text) return;
+    window.speechSynthesis.cancel();
+    const utt = new SpeechSynthesisUtterance(text);
+    utt.lang  = lang === "hi" ? "hi-IN" : lang === "ta" ? "ta-IN" :
+                lang === "te" ? "te-IN" : lang === "bn" ? "bn-IN" : "en-US";
+    utt.rate  = 0.92; utt.pitch = 1.0; utt.volume = 1.0;
+    utt.onstart = () => setTtsPlaying(true);
+    utt.onend   = () => setTtsPlaying(false);
+    utt.onerror = () => setTtsPlaying(false);
+    window.speechSynthesis.speak(utt);
+  }
+
+  function stopSpeaking() {
+    window.speechSynthesis.cancel();
+    setTtsPlaying(false);
+  }
 
   // ── Run pipeline ─────────────────────────────────────────────────────────
   async function runPipeline() {
@@ -197,21 +325,23 @@ export default function App() {
     <div className={`shell ${darkTheme ? "theme-dark" : "theme-light"}`}>
       {/* ── Header ── */}
       <header className="header">
-        <div className="logo">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
-            <circle cx="16" cy="16" r="6" stroke="#00e5ff" strokeWidth="1.5" fill="none"/>
-            <circle cx="6" cy="8" r="3" stroke="#7c3aed" strokeWidth="1.5" fill="none"/>
-            <circle cx="26" cy="8" r="3" stroke="#7c3aed" strokeWidth="1.5" fill="none"/>
-            <circle cx="6" cy="24" r="3" stroke="#10b981" strokeWidth="1.5" fill="none"/>
-            <circle cx="26" cy="24" r="3" stroke="#10b981" strokeWidth="1.5" fill="none"/>
-            <line x1="10" y1="16" x2="7" y2="10" stroke="#00e5ff" strokeWidth="0.8" strokeOpacity="0.6"/>
-            <line x1="10" y1="16" x2="7" y2="22" stroke="#00e5ff" strokeWidth="0.8" strokeOpacity="0.6"/>
-            <line x1="22" y1="16" x2="25" y2="10" stroke="#00e5ff" strokeWidth="0.8" strokeOpacity="0.6"/>
-            <line x1="22" y1="16" x2="25" y2="22" stroke="#00e5ff" strokeWidth="0.8" strokeOpacity="0.6"/>
-          </svg>
-          <div>
-            <div className="logo-text">GCP-GraphRAG</div>
-            <div className="logo-sub">Graph Context Pruning</div>
+        <div className="logo-mark">
+          <div className="logo-icon">
+            <svg width="22" height="22" viewBox="0 0 32 32" fill="none">
+              <circle cx="16" cy="16" r="6" stroke="white" strokeWidth="1.8" fill="none"/>
+              <circle cx="6"  cy="8"  r="3" stroke="rgba(255,255,255,0.7)" strokeWidth="1.5" fill="none"/>
+              <circle cx="26" cy="8"  r="3" stroke="rgba(255,255,255,0.7)" strokeWidth="1.5" fill="none"/>
+              <circle cx="6"  cy="24" r="3" stroke="rgba(255,255,255,0.7)" strokeWidth="1.5" fill="none"/>
+              <circle cx="26" cy="24" r="3" stroke="rgba(255,255,255,0.7)" strokeWidth="1.5" fill="none"/>
+              <line x1="10" y1="16" x2="7"  y2="10" stroke="white" strokeWidth="0.9" strokeOpacity="0.6"/>
+              <line x1="10" y1="16" x2="7"  y2="22" stroke="white" strokeWidth="0.9" strokeOpacity="0.6"/>
+              <line x1="22" y1="16" x2="25" y2="10" stroke="white" strokeWidth="0.9" strokeOpacity="0.6"/>
+              <line x1="22" y1="16" x2="25" y2="22" stroke="white" strokeWidth="0.9" strokeOpacity="0.6"/>
+            </svg>
+          </div>
+          <div className="logo-text-wrap">
+            <div className="logo-title">GCP-GraphRAG</div>
+            <div className="logo-sub">Multimodal Multilingual RAG with Graph Context Pruning</div>
           </div>
         </div>
 
@@ -231,18 +361,24 @@ export default function App() {
                title={serverOk === true ? "API connected" : serverOk === false ? "API unreachable – start server.py" : "Checking…"} />
           <span className="header-chip chip-cyan">v1.0</span>
           <span className="header-chip chip-violet">Research</span>
+          <button className="bm-header-btn" onClick={() => setShowBenchmark(true)}
+            title="Run benchmark evaluation suite">🧪 Benchmark</button>
         </div>
       </header>
 
       {/* ── Sidebar ── */}
       <aside className="sidebar">
         <SidebarSection label="GCP Weights">
-          <RangeRow label="Relevance" id="relevance_weight" value={config.relevance_weight}
+          <RangeRow label="α Relevance" id="relevance_weight" value={config.relevance_weight}
             onChange={v => updateConfig("relevance_weight", v)} min={0} max={1} step={0.05} />
-          <RangeRow label="Coherence" id="coherence_weight" value={config.coherence_weight}
+          <RangeRow label="β Coherence" id="coherence_weight" value={config.coherence_weight}
             onChange={v => updateConfig("coherence_weight", v)} min={0} max={1} step={0.05} />
-          <RangeRow label="Provenance" id="provenance_weight" value={config.provenance_weight}
+          <RangeRow label="γ Provenance" id="provenance_weight" value={config.provenance_weight}
             onChange={v => updateConfig("provenance_weight", v)} min={0} max={1} step={0.05} />
+          <RangeRow label="δ Diversity" id="diversity_weight" value={config.diversity_weight ?? 0.25}
+            onChange={v => updateConfig("diversity_weight", v)} min={0} max={1} step={0.05} />
+          <RangeRow label="ε Density Floor" id="density_floor" value={config.density_floor ?? 0.01}
+            onChange={v => updateConfig("density_floor", v)} min={0} max={0.1} step={0.005} />
         </SidebarSection>
 
         <hr className="divider"/>
@@ -394,6 +530,28 @@ export default function App() {
               rows={2}
               onKeyDown={e => { if (e.key === "Enter" && e.ctrlKey) runPipeline(); }}
             />
+            <label
+              className={"mic-btn" + (recording ? " mic-active" : "")}
+              title="Click to record voice query"
+              style={{cursor:"pointer"}}
+            >
+              <input
+                type="file"
+                accept="audio/*"
+                capture="microphone"
+                style={{display:"none"}}
+                onChange={handleAudioFile}
+              />
+              {recording ? "⏳" : "🎙"}
+            </label>
+            <button
+              className={"mic-btn" + (recording ? " mic-active" : "")}
+              onClick={recording ? stopRecording : startRecording}
+              title={recording ? "Stop recording" : "Record voice query (browser mic)"}
+              style={{fontSize:"11px", padding:"0 8px"}}
+            >
+              {recording ? "⏹ Stop" : "⏺ Rec"}
+            </button>
             <select className="lang-select" value={lang} onChange={e => setLang(e.target.value)}>
               {["en","hi","ta","fr","de","es","zh","ar"].map(l => <option key={l}>{l}</option>)}
             </select>
@@ -519,10 +677,20 @@ export default function App() {
             badge={result?.token_stats ? `${result.token_stats.tokens_used} tokens` : null}
             badgeClass="badge-amber"
             extra={result ? (
-              <button className="report-btn" onClick={() => setShowReport(true)}
-                title="Generate research report">
-                📄 Report
-              </button>
+              <div style={{display:"flex",gap:6}}>
+                <button
+                  className={"tts-btn" + (ttsPlaying ? " tts-active" : "")}
+                  onClick={() => ttsPlaying ? stopSpeaking() : speakResponse(result.response)}
+                  title={ttsPlaying ? "Stop speaking" : "Read response aloud"}
+                  disabled={!result?.response}
+                >
+                  {ttsPlaying ? "⏹ Stop" : "🔊 Speak"}
+                </button>
+                <button className="report-btn" onClick={() => setShowReport(true)}
+                  title="Generate research report">
+                  📄 Report
+                </button>
+              </div>
             ) : null}
           >
             {running ? (
@@ -543,6 +711,20 @@ export default function App() {
         <CorpusManager
           onClose={() => setShowCorpus(false)}
           onCorpusChange={() => api.health().then(d => setCorpusSize(d.corpus_size || 0))}
+          key={showCorpus ? "open" : "closed"}
+        />
+      )}
+
+      {showBenchmark && (
+        <BenchmarkPanel
+          config={{...config,
+            embedding_model: embeddingModel || "bge-m3",
+            generator_model: generatorModel || "mistral",
+            device: config.device || "cuda",
+            top_k: config.top_k || 8,
+            context_length: config.context_length || 4096,
+          }}
+          onClose={() => setShowBenchmark(false)}
         />
       )}
 
@@ -737,27 +919,48 @@ function MetricsGrid({ metrics }) {
 }
 
 function ResponsePanel({ result }) {
-  const ts = result.token_stats || {};
+  const ts  = result.token_stats || {};
+  const red = ((ts.reduction_ratio || 0) * 100).toFixed(1);
+  const responseText = (result.response || "").trim();
+
   return (
     <>
       <div className="response-box">
-        {result.response?.split("\n").map((line, i) => (
-          <span key={i}>{line}<br/></span>
-        ))}
+        {responseText
+          ? responseText.split("\n").map((line, i) => (
+              <span key={i}>{line}<br/></span>
+            ))
+          : <span style={{color:"var(--text-muted)",fontStyle:"italic"}}>
+              No response generated
+            </span>
+        }
       </div>
-      <div className="token-stat-row">
-        {[
-          ["budget", ts.token_budget],
-          ["used", ts.tokens_used],
-          ["reduction", `${((ts.reduction_ratio || 0) * 100).toFixed(1)}%`],
-          ["selected", `${ts.num_selected}/${ts.num_candidates}`],
-        ].map(([k, v]) => (
-          <div className="stat-chip" key={k}>
-            <span className="chip-key">{k}</span>
-            <span className="chip-val">{v}</span>
+      {(ts.token_budget || ts.tokens_used) && (
+        <div className="token-stat-row">
+          <div className="token-stat-chip chip-budget">
+            <span className="tsc-label">budget</span>
+            <span className="tsc-val">{ts.token_budget}</span>
           </div>
-        ))}
-      </div>
+          <div className="token-stat-chip chip-used">
+            <span className="tsc-label">used</span>
+            <span className="tsc-val">{ts.tokens_used}</span>
+          </div>
+          <div className={"token-stat-chip " + (parseFloat(red) > 20 ? "chip-green" : "chip-reduction")}>
+            <span className="tsc-label">reduction</span>
+            <span className="tsc-val">{red}%</span>
+          </div>
+          <div className="token-stat-chip chip-selected">
+            <span className="tsc-label">selected</span>
+            <span className="tsc-val">{ts.num_selected}/{ts.num_candidates}</span>
+          </div>
+          <div className="token-stat-chip chip-diversity" title="Diversity weight δ — facility-location D(S)">
+            <span className="tsc-label">α·β·γ·δ</span>
+            <span className="tsc-val" style={{fontSize:"0.7rem"}}>
+              {result._config ? `${result._config.relevance_weight?.toFixed(2)}·${result._config.coherence_weight?.toFixed(2)}·${result._config.provenance_weight?.toFixed(2)}·${result._config.diversity_weight?.toFixed(2)}` : "QGCP"}
+            </span>
+          </div>
+        </div>
+      )}
     </>
   );
 }

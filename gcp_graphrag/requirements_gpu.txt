@@ -1,0 +1,39 @@
+# GCP-GraphRAG — 64GB RAM + 8GB GPU Requirements
+# Install with: pip install -r requirements_gpu.txt
+
+# ── Core ─────────────────────────────────────────────────────────────────────
+numpy>=1.24
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+pydantic>=2.0
+watchdog>=4.0.0
+python-multipart>=0.0.9
+requests>=2.31.0
+
+# ── Vector indexing (GPU-accelerated) ─────────────────────────────────────────
+faiss-gpu>=1.7          # GPU FAISS — much faster than faiss-cpu
+# faiss-cpu>=1.7        # fallback if no CUDA
+
+# ── SOTA Embedding: BAAI/bge-m3 ───────────────────────────────────────────────
+FlagEmbedding>=1.2.9    # BGE-M3 encoder (SOTA multilingual)
+torch>=2.1              # required for GPU acceleration
+transformers>=4.38      # for MuRIL / mDeBERTa / CLIP
+sentence-transformers>=2.7  # fallback encoder
+
+# ── Vision + Audio ────────────────────────────────────────────────────────────
+Pillow>=10.0            # image reading
+openai-whisper>=20230314 # audio transcription (large-v3 on GPU)
+# open-clip-torch>=2.23  # alternative CLIP
+
+# ── Document reading ──────────────────────────────────────────────────────────
+pypdf>=4.0
+python-docx>=1.1
+beautifulsoup4>=4.12
+
+# ── OCR ───────────────────────────────────────────────────────────────────────
+pytesseract>=0.3.10     # Tesseract Python wrapper
+
+# ── Evaluation ────────────────────────────────────────────────────────────────
+rouge-score>=0.1.2
+nltk>=3.8
+scipy>=1.11

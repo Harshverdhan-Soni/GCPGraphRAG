@@ -1,0 +1,51 @@
+
+DRONE REGULATIONS IN INDIA 2023 — OFFICIAL SUMMARY
+
+Ministry of Civil Aviation — Unmanned Aircraft System Rules 2021 (UAS Rules)
+
+WEIGHT CATEGORIES:
+- Nano drones: below 250 grams — no registration required
+- Micro drones: 250g to 2 kg — basic registration
+- Small drones: 2 kg to 25 kg — standard certification
+- Medium drones: 25 kg to 150 kg — enhanced certification
+- Large drones: above 150 kg — full commercial certification
+
+REMOTE ID REQUIREMENT (2023 update):
+All drones weighing more than 250 grams must be equipped with Remote ID.
+Remote ID broadcasts drone identity, location, altitude and operator details.
+Registration is mandatory on the Digital Sky platform (digitalsky.dgca.gov.in).
+
+OPERATOR CERTIFICATION:
+- Unmanned Aircraft Operator Permit (UAOP): Required for all commercial operations
+- Remote Pilot Certificate (RPC): Mandatory for drones above 2 kg
+- Training from DGCA-approved drone schools required
+- Minimum age: 18 years for commercial pilots
+
+NO-FLY ZONES:
+- Within 5 km of international airports
+- Within 3 km of domestic airports
+- Within 25 km of international borders
+- Within 3 km of defence installations
+- Over or near nuclear power plants
+- Eco-sensitive zones without special permission
+
+GREEN ZONES:
+Agricultural drones may operate in designated Green Zones without prior permission.
+Green zones are pre-approved areas for specific drone activities.
+Agricultural spraying drones have simplified compliance requirements.
+
+COMMERCIAL OPERATIONS:
+All commercial drone operators must register with DGCA.
+Corporate entities using drones for business need UAOP.
+Drones used for surveillance, photography, or delivery need special permits.
+Insurance is mandatory for drones above 2 kg used commercially.
+
+PENALTIES:
+Violation of UAS Rules: Fine up to Rs 1 lakh and imprisonment up to 2 years.
+Operating in no-fly zones: Immediate drone confiscation and legal action.
+Flying without registration: Fine up to Rs 25,000.
+
+INTERNATIONAL OPERATIONS:
+Foreign-owned drones require special clearance from Ministry of Home Affairs.
+No autonomous international border crossing permitted.
+Real-time tracking mandatory for border zone operations.

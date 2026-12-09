@@ -1,0 +1,2134 @@
+\documentclass[journal]{IEEEtran}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cite}
+\usepackage{enumitem}
+\usepackage{color}
+\usepackage{xcolor}
+\usepackage{subfigure}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% TITLE
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\title{
+GCP-GraphRAG++: Submodular Graph Context Pruning under Token Budgets
+for Multimodal and Multilingual Retrieval-Augmented Generation
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% AUTHORS
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\author{
+Harshvardhan~Soni,
+Parikshit~Saikia,
+Badal~Soni,
+and~Jitesh~Choudhary
+\thanks{
+H. Soni and J. Choudhary are with the Centre for Development of Advanced Computing,
+Centre in North East (CDAC-CINE), India.
+}
+\thanks{
+H. Soni, P. Saikia and B. Soni are with the Department of Computer Science and Engineering,
+National Institute of Technology Silchar, Assam, India.
+}
+\thanks{
+Corresponding Author: Harshvardhan Soni
+(email: harshverdhan24\_rs@cse.nits.ac.in)
+}
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{document}
+
+\maketitle
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{abstract}
+
+Retrieval-Augmented Generation (RAG) grounds Large Language Models
+(LLMs) in external knowledge, and graph-based RAG (GraphRAG) improves
+retrieval by reasoning over connected evidence. Existing systems,
+however, ignore the generator's token budget: they inject long,
+redundant contexts that raise latency and cost and degrade answers
+(the ``lost-in-the-middle'' effect), problems that worsen in
+multilingual and multimodal settings where transliteration,
+code-switching, and cross-modal evidence add redundancy. We present
+\textbf{GCP-GraphRAG++}, a token-budget-constrained graph retrieval
+framework. Retrieved text, image, and speech evidence forms a
+heterogeneous graph with semantic, structural, cross-modal, and
+cross-lingual edges. Query relevance is propagated with a
+provenance-aware attention mechanism (PA-HGAT), and \textbf{Query-Aware
+Graph Context Pruning (QGCP)} selects evidence by maximizing a
+monotone submodular utility---relevance, coherence, provenance, and
+coverage---under a hard knapsack budget. A density-greedy solver with a
+best-singleton check runs in $O(|V|^2\log|V|)$ with a
+$\tfrac{1}{2}(1-1/e)$ guarantee, and
+partial enumeration attains the optimal $(1-1/e)$; empirically the
+greedy solver retains $98.6\%$ of the exact optimum. On HotpotQA,
+GCP-GraphRAG++ injects $41\%$ less context than naive RAG while
+improving F1 by $9.1$ points and lowering end-to-end latency, with
+gains that widen as the budget shrinks. Results on MuSiQue, IndicQA,
+XQuAD, DocVQA, and a provenance-rich held-out government corpus
+confirm consistent gains across languages and modalities.
+
+\end{abstract}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{IEEEkeywords}
+Retrieval-Augmented Generation,
+Graph Neural Networks,
+GraphRAG,
+Multimodal Learning,
+Multilingual AI,
+Context Pruning,
+Token Budget,
+Large Language Models.
+\end{IEEEkeywords}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+\label{sec:intro}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\IEEEPARstart{L}{arge} Language Models (LLMs) have transformed
+natural language understanding and generation, yet they remain
+constrained by a fixed parametric memory that is frozen at
+training time and prone to hallucination on knowledge-intensive
+tasks~\cite{lewis2020rag}. Retrieval-Augmented
+Generation (RAG) addresses these limitations by conditioning
+generation on documents retrieved from an external corpus at
+inference time, thereby decoupling \emph{knowledge} from
+\emph{reasoning}: the corpus can be updated independently of the
+model, and every generated statement can, in principle, be traced
+to a retrieved source~\cite{lewis2020rag,karpukhin2020dpr}. This
+separation is especially valuable in domains where the underlying
+knowledge base changes rapidly---government advisories, healthcare
+guidelines, agricultural best practices, and legal
+amendments---and where retraining a foundation model for every
+update is economically infeasible.
+
+\subsection{Background}
+\label{sec:background}
+
+A conventional RAG pipeline proceeds in three stages: (i) an
+\emph{indexing} stage that chunks documents and encodes them as
+dense vectors stored in an Approximate Nearest-Neighbor (ANN)
+index such as the Facebook AI Similarity Search
+(FAISS) library~\cite{johnson2019faiss}; (ii) a \emph{retrieval}
+stage that encodes the query with the same encoder and fetches the
+top-$k$ most similar chunks; and (iii) a \emph{generation} stage
+that conditions an LLM on the concatenation of the query and the
+retrieved chunks. Dense retrievers such as Dense Passage Retrieval
+(DPR)~\cite{karpukhin2020dpr} and late-interaction models such as
+ColBERT (Contextualized Late Interaction over
+BERT)~\cite{khattab2020colbert} have substantially improved the
+recall of the retrieval stage. Despite this progress, conventional
+RAG pipelines still suffer from three structural limitations:
+
+\begin{itemize}
+\item \textbf{Redundant context retrieval.} Top-$k$ dense retrieval
+treats each passage independently and frequently returns
+semantically duplicated or highly overlapping chunks, wasting the
+generator's limited context window.
+\item \textbf{Ineffective long-context utilization.} Injecting long,
+unstructured contexts degrades generation quality due to positional
+biases (the ``lost-in-the-middle'' effect~\cite{liu2024lostmiddle})
+and inflates latency,
+memory, and monetary cost.
+\item \textbf{Lack of relational reasoning across evidence.} Flat
+ranking cannot exploit inter-evidence relationships---semantic
+overlap, co-reference, shared provenance, or cross-modal
+correspondence---that are essential for multi-hop reasoning.
+\end{itemize}
+
+Graph-based RAG (GraphRAG)
+frameworks~\cite{graphrag2024,grape2023,mmgraphrag2024}
+mitigate the third limitation by structuring retrieved evidence as
+a graph and propagating query relevance through it, enabling
+multi-hop reasoning that flat retrievers cannot support. However,
+they generally do not address the first two limitations: they
+construct and traverse graphs without any explicit notion of the
+generator's token budget, so the pruned context can still exceed
+what the LLM can efficiently consume.
+
+\subsection{Motivation}
+\label{sec:motivation}
+
+The gap becomes acute in multilingual and multimodal deployments.
+Consider a citizen-facing advisory system that must answer a
+farmer's spoken query in a regional language, grounded in a
+knowledge base that mixes textual circulars, scanned document
+images, and audio bulletins. Here the evidence is not only
+redundant but heterogeneous and cross-script: the same fact may
+appear as Hindi text, as a transliterated Roman-script phrase, as a
+caption on an image, and as a spoken sentence in an audio clip.
+Existing GraphRAG systems exhibit four concrete shortcomings in
+this regime:
+
+\begin{enumerate}
+\item \textbf{Absence of token-budget-aware retrieval.} Evidence
+selection is decoupled from the hard constraint $T_{\max}$ imposed
+by the generator, so pruning is best-effort rather than
+guaranteed to fit the budget.
+\item \textbf{Limited multilingual support.} Cross-script and
+code-switched evidence is poorly aligned, so relevant multilingual
+passages are either missed or redundantly retrieved across
+languages.
+\item \textbf{Lack of multimodal evidence integration.} Text,
+image, and audio evidence is fused late or treated as isolated
+embeddings, precluding genuine cross-modal multi-hop reasoning.
+\item \textbf{Inability to jointly optimize relevance and
+efficiency.} Systems optimize either ranking quality or
+compression, but not the combined objective of maximizing utility
+per token under a fixed budget.
+\end{enumerate}
+
+\subsection{Research Questions}
+\label{sec:rqs}
+
+This work is organized around the following research questions,
+which we answer empirically in Section~\ref{sec:setup}:
+
+\begin{itemize}
+\item \textbf{RQ1:} Can graph-based context pruning improve
+downstream answer quality (F1, ROUGE-L) over flat RAG and
+un-pruned GraphRAG \emph{at the same token budget}?
+\item \textbf{RQ2:} How does token/context reduction trade off
+against answer quality across budget levels, and does the
+advantage of pruning grow as the budget shrinks?
+\item \textbf{RQ3:} Does graph attention-based relevance
+propagation add value over raw cosine-similarity ranking?
+\item \textbf{RQ4:} How sensitive is performance to the utility
+weights $(\alpha,\beta,\gamma,\delta)$, and is there a stable
+operating region?
+\item \textbf{RQ5:} Does the framework generalize across languages
+(beyond English) and across modalities (beyond text)?
+\item \textbf{RQ6:} How does the greedy pruning solver compare to an
+exact solver on small graphs, in both quality and runtime?
+\end{itemize}
+
+\subsection{Contributions}
+\label{sec:contributions}
+
+Building on our Graph Context Pruning (GCP) approach,
+GCP-GraphRAG~\cite{soni2026gcpgraphrag}, the major contributions of
+this paper are as follows:
+
+\begin{enumerate}
+\item We propose \textbf{GCP-GraphRAG++}, a
+\emph{token-budget-constrained} GraphRAG framework that unifies
+multimodal and multilingual evidence in a single heterogeneous
+graph and makes the generator's token budget a first-class
+constraint on retrieval.
+\item We introduce \textbf{Query-Aware Graph Context Pruning
+(QGCP)}, which formulates evidence selection as a constrained
+subgraph optimization problem that jointly maximizes relevance,
+contextual coherence, provenance reliability, and diversity under a
+hard token budget.
+\item We propose a \textbf{Provenance-Aware Heterogeneous Graph
+Attention mechanism (PA-HGAT)} that performs query-conditioned
+relevance propagation over typed nodes and edges and yields
+node-level utility scores usable as a submodular proxy; it is used
+here in a \emph{parameter-free} cosine-attention configuration, with
+a trainable variant left to future work.
+\item We provide a \textbf{theoretical analysis} showing that the
+QGCP objective is monotone and submodular under a knapsack
+constraint, so that a density-greedy solver with a best-singleton
+check attains a
+$\tfrac{1}{2}(1-1/e)$ approximation in $O(|V|^2\log|V|)$ time and a
+partial-enumeration variant attains the best-possible $(1-1/e)$
+approximation.
+\item We provide a \textbf{reproducible evaluation protocol} and
+report results over multilingual (IndicQA, XQuAD) and multimodal
+(DocVQA) benchmarks and multi-hop QA (HotpotQA, MuSiQue), isolating
+the contribution of each component.
+\end{enumerate}
+
+\noindent\emph{Relation to the conference version.} A preliminary
+version of this framework appeared in our conference
+paper~\cite{soni2026gcpgraphrag}. This article substantially extends
+it with: (i) the formal set-level QGCP optimization and its
+monotone-submodular analysis with $(1-1/e)$/$\tfrac{1}{2}(1-1/e)$
+approximation guarantees (Sections~\ref{sec:problem},~\ref{sec:theory});
+(ii) the provenance-aware attention mechanism and provenance score
+(Section~\ref{sec:method}); (iii) cross-lingual edges and the
+parameter-free formulation; and (iv) a full empirical study with
+external baselines, ablations, a provenance-active held-out corpus,
+and explainability and latency analyses
+(Sections~\ref{sec:setup}--\ref{sec:results}). No figure or table is
+reused verbatim.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Related Work}
+\label{sec:related}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+We review prior work around five themes, noting for each the
+limitation that motivates our design, and conclude by positioning
+GCP-GraphRAG++ with respect to the collective state of the art
+(Section~\ref{sec:gapsynth}).
+
+\subsection{Retrieval-Augmented Generation}
+
+RAG~\cite{lewis2020rag} augments a parametric generator with a
+non-parametric retriever, retrieving relevant passages at inference
+time and conditioning generation on them. Dense
+retrievers---DPR~\cite{karpukhin2020dpr} and
+ColBERT~\cite{khattab2020colbert}---map queries and passages into a
+shared vector space and rank by similarity, substantially improving
+recall over sparse lexical methods, while transformer encoders such
+as BERT~\cite{devlin2019bert} underpin these representations.
+A fundamental limitation, however, is that these retrievers score
+each passage independently and cannot reason about inter-passage
+relationships, so they produce redundant, unstructured contexts and
+provide no mechanism to fit a generator's token budget. Our work retains a dense retriever as a
+high-recall first stage but adds a graph-structured, budget-aware
+selection stage on top of it.
+
+\subsection{GraphRAG Frameworks}
+
+A growing body of work structures retrieved evidence as a graph to
+enable relational reasoning. Microsoft's
+GraphRAG~\cite{graphrag2024} builds entity-relation graphs over a
+corpus and traverses them for query answering;
+Grape~\cite{grape2023} augments a passage reader with a knowledge
+graph for open-domain QA; HippoRAG~\cite{gutierrez2024hipporag} and
+LightRAG~\cite{guo2024lightrag} index corpora as knowledge graphs for
+efficient multi-hop retrieval; and RAPTOR~\cite{sarthi2024raptor}
+builds a hierarchical summary tree. In the multimodal setting,
+MMGraphRAG~\cite{mmgraphrag2024} and
+mKG-RAG~\cite{xu2024crossmodalgnn} extend graph-based retrieval to
+image--text knowledge graphs. Most closely related,
+G-Retriever~\cite{he2024gretriever} selects a connected subgraph for
+graph RAG by solving a prize-collecting Steiner-tree problem under a
+size constraint. These methods focus on
+\emph{relevance propagation} or size-constrained selection and
+improve ranking, but they omit an explicit \emph{token}-budget
+constraint with an approximation guarantee during context
+construction:
+pruning, where present, is a post-hoc truncation rather than a
+constrained optimization, and provenance reliability is not modeled
+during propagation. GCP-GraphRAG++ instead couples budget-aware
+selection to the graph as a constrained optimization with a formal
+guarantee.
+
+\subsection{Context Pruning and Compression in RAG}
+
+Context pruning reduces the number of tokens passed to the
+generator. Approaches include extractive sentence selection,
+learned prompt compressors such as
+LongLLMLingua~\cite{jiang2024longllmlingua} and
+RECOMP~\cite{xu2024recomp}, and reranking-then-truncation
+pipelines. Most of these operate on a flat list of passages and
+optimize a single relevance signal; they neither model
+inter-evidence structure nor enforce a hard budget with a
+correctness guarantee, so they can discard evidence that is
+individually weak but collectively necessary for a multi-hop
+answer. In contrast, QGCP prunes \emph{on the graph}, preserving
+connectivity and coherence between retained evidence, and enforces
+$T_{\max}$ as an explicit knapsack constraint with a
+$\tfrac{1}{2}(1-1/e)$ guarantee for the density-greedy solver and the
+optimal $(1-1/e)$ under partial enumeration.
+
+\subsection{Multimodal RAG}
+
+Vision-language encoders such as CLIP (Contrastive Language--Image
+Pre-training)~\cite{radford2021clip} and
+BLIP-2~\cite{li2023blip2}, multimodal assistants such as
+LLaVA~\cite{liu2023llava}, and speech models such as
+Whisper~\cite{radford2023whisper} enable retrieval over images and
+audio by projecting all modalities into a shared embedding space.
+Such systems, however, typically apply \emph{late
+fusion} and do not construct an explicit cross-modal evidence graph
+with budget-aware pruning, so cross-modal evidence cannot
+participate in multi-hop reasoning and cannot be jointly de-duplicated
+against text. Our heterogeneous graph links text, image, and audio
+nodes through cross-modal edges, enabling multi-hop reasoning that
+spans modalities under a shared budget.
+
+\subsection{Multilingual and Cross-Script Retrieval}
+
+Multilingual encoders such as
+mDeBERTa-V3~\cite{he2023debertav3} and XLM-R~\cite{conneau2020xlmr},
+and Indic-specialized resources, support cross-lingual
+representation and cross-script alignment, while national
+initiatives such as AI4Bharat~\cite{ai4bharat} and
+BHASHINI~\cite{bhashini} and parallel corpora such as
+Samanantar~\cite{ramesh2022samanantar} provide the data for Indic
+multilingual retrieval. Prior retrievers, however, embed multiple
+languages without managing redundancy \emph{across} languages and
+scripts, so a fact appearing in Hindi text and its transliterated
+Roman-script form is retrieved twice and wastes budget.
+GCP-GraphRAG++ adds cross-lingual graph edges that connect
+semantically equivalent evidence across languages, so that
+transliterated and code-switched duplicates are pruned jointly.
+
+\subsection{Graph Neural Networks for Retrieval}
+
+GNNs~\cite{kipf2017gcn,wu2021gnnsurvey} learn representations by
+message passing over graph neighborhoods. Graph Attention Networks
+(GATs)~\cite{velickovic2018gat} assign learnable attention weights
+to edges, enabling selective aggregation that emphasizes the most
+informative neighbors, and GraphSAGE~\cite{hamilton2017graphsage}
+enables inductive generalization to unseen nodes---essential when
+the evidence graph is constructed anew for each query.
+Standard GATs, however, are homogeneous and content-only: they
+neither distinguish edge types (semantic vs.\ structural vs.\
+cross-modal) nor incorporate the reliability of a source into
+attention. We extend GAT message passing to a \emph{heterogeneous,
+provenance-aware} setting in which typed edges and a provenance
+signal modulate attention, and in which the attention weights double
+as a relevance proxy for pruning. We use this mechanism in a
+parameter-free (cosine-attention) configuration; a trained variant is
+left to future work.
+
+\subsection{Positioning of GCP-GraphRAG++}
+\label{sec:gapsynth}
+
+Table~\ref{tab:comparison} contrasts representative frameworks along
+the axes most relevant to our setting. Taken together, the prior
+work above leaves four open challenges: (C1) a \emph{unified
+multimodal graph} that reasons jointly over text, image, and audio
+rather than fusing modalities late~\cite{mmgraphrag2024,xu2024crossmodalgnn};
+(C2) \emph{token-budget-aware} evidence selection with a correctness
+guarantee rather than post-hoc
+truncation~\cite{graphrag2024,grape2023};
+(C3) management of \emph{cross-lingual and code-switched redundancy}
+across scripts~\cite{he2023debertav3,conneau2020xlmr}; and
+(C4) \emph{provenance modeling and explainability} during
+retrieval~\cite{velickovic2018gat,graphrag2024}. GCP-GraphRAG++
+responds to each: the heterogeneous evidence graph
+(Section~\ref{sec:method}) addresses~C1; the QGCP knapsack
+formulation with its $(1-1/e)$ guarantee ($c=3$;
+$\tfrac{1}{2}(1-1/e)$ for the deployed $c=0$)
+(Sections~\ref{sec:problem},~\ref{sec:theory}) addresses~C2;
+cross-lingual edges address~C3; and the provenance-aware attention
+of PA-HGAT, together with provenance-annotated linearization,
+addresses~C4.
+
+\begin{table}[t]
+\centering
+\caption{Comparison of RAG-based retrieval frameworks.
+Ltd.~=~limited, Part.~=~partial.}
+\label{tab:comparison}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Approach & Multi- & Graph- & Token- & Multi- & Explain- \\
+ & modal & based & aware & lingual & able \\
+\midrule
+RAG~\cite{lewis2020rag}            & No  & No  & No  & Ltd. & No \\
+DPR/ColBERT~\cite{karpukhin2020dpr,khattab2020colbert} & No  & No  & No  & Ltd. & No \\
+mKG-RAG~\cite{xu2024crossmodalgnn} & Yes & Yes & No  & Ltd. & Part. \\
+Grape~\cite{grape2023}             & No  & Yes & No  & No   & Part. \\
+GraphRAG~\cite{graphrag2024}       & No  & Yes & No  & No   & Part. \\
+HippoRAG~\cite{gutierrez2024hipporag} & No & Yes & No & No & Part. \\
+G-Retriever~\cite{he2024gretriever} & No & Yes & Size & No & Part. \\
+MMGraphRAG~\cite{mmgraphrag2024}   & Yes & Yes & No  & Ltd. & Part. \\
+\textbf{GCP-GraphRAG++ (ours)}     & Yes & Yes & Yes & Yes  & Yes \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Problem Formulation}
+\label{sec:problem}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+Let $q$ be a user query expressed in an arbitrary (possibly
+low-resource) language $L$, and let
+$E=\{e_1,e_2,\dots,e_n\}$ be the set of candidate evidence units
+returned by a high-recall retriever. Each $e_i$ is a fine-grained
+multimodal unit---a text chunk, an image region, or an audio
+segment---encoded as $h_i\in\mathbb{R}^d$ in a shared latent space.
+We organize $E$ as a heterogeneous evidence graph
+
+\begin{equation}
+G=(V,E_G,W),
+\end{equation}
+
+where $V=\{v_1,\dots,v_n\}$ are evidence nodes (one per $e_i$),
+$E_G\subseteq V\times V$ are typed edges encoding semantic,
+structural, or cross-modal relations, and
+$W:E_G\rightarrow[0,1]$ assigns edge weights. Each node $v_i$
+carries a modality type, an embedding $h_i$, a token cost
+$t(v_i)=\text{Tokens}(e_i)$, and a provenance descriptor.
+
+Given a token budget $T_{\max}$ imposed by the generator, our
+objective is to select a subset
+$\hat{V}\subseteq V$ that maximizes total utility subject to the
+budget:
+
+\begin{equation}
+\label{eq:objective}
+\hat{V}^\star=\arg\max_{\hat{V}\subseteq V}
+\;\; U(\hat{V},q)
+\quad\text{s.t.}\quad
+\sum_{v_i\in\hat{V}} t(v_i)\le T_{\max},
+\end{equation}
+
+where $U(\hat{V},q)$ is a set-utility function that rewards
+selecting evidence that is relevant to $q$, mutually coherent,
+reliable in provenance, and non-redundant. Because low-utility
+candidates waste tokens even when the budget does not bind, the
+selector additionally applies a \emph{utility-density floor}
+$\varepsilon$: a node is admitted only while its marginal utility per
+token exceeds $\varepsilon$, so the algorithm's output $\hat{V}$ can
+be smaller than the budget allows (the floor is a practical
+early-stopping rule; the optimum $\hat{V}^\star$ and the guarantees
+of Section~\ref{sec:theory} are defined for $\varepsilon=0$). The
+\emph{context reduction} reported throughout is defined, for every
+method and at the same $T_{\max}$, relative to the Naive RAG prompt:
+$\text{Red}=1-\bar{t}_{\text{method}}/\bar{t}_{\text{Naive}}$, where
+$\bar{t}$ is the average number of injected tokens. The result tables
+report $\bar{t}$ directly so the reductions can be verified; the
+reduction varies with the utility weights (even at a fixed budget)
+because the floor $\varepsilon$ and the utility ordering change how
+many nodes are retained. The grounded answer is then generated as
+
+\begin{equation}
+y=G_{\text{LLM}}\big(\text{Linearize}(\hat{V}^\star),\,q\big),
+\end{equation}
+
+where $\text{Linearize}(\cdot)$ serializes the selected subgraph
+into a provenance-annotated textual context.
+
+\vspace{2pt}
+\noindent\textbf{Definition 1 (Set utility).} We define the utility
+of a selected set $S\subseteq V$ at the set level, combining three
+\emph{modular} terms---query relevance $R_i$, contextual coherence
+$C_i$, and provenance reliability $P_i$ (all per-node, in $[0,1]$)---with
+a \emph{set-level} diversity term $D(S)$:
+
+\begin{equation}
+\label{eq:utility}
+U(S,q)=\alpha\!\sum_{v_i\in S}\! R_i
+      +\beta\!\sum_{v_i\in S}\! C_i
+      +\gamma\!\sum_{v_i\in S}\! P_i
+      +\delta\,D(S),
+\end{equation}
+\begin{equation}
+\label{eq:diversity}
+D(S)=\frac{1}{|V|}\sum_{u\in V}\max_{v_i\in S}\text{sim}(u,v_i),
+\qquad \text{sim}(\cdot,\cdot)\in[0,1],
+\end{equation}
+
+with weights $\alpha,\beta,\gamma,\delta\ge0$,
+$\alpha+\beta+\gamma+\delta=1$, where $\text{sim}$ is a non-negative
+(rectified or $[0,1]$-shifted) cosine similarity. The diversity term
+is the facility-location coverage of the candidate pool by $S$; it is
+normalized by $|V|$ so its scale is comparable to the modular terms
+across graph sizes. The \emph{marginal utility} of adding node $v$ to
+a partial solution $S$---used by the greedy selector in
+Algorithm~\ref{alg:qgcp}---follows directly from
+Eq.~\eqref{eq:utility}:
+
+\begin{equation}
+\label{eq:margutil}
+\begin{split}
+\Delta(v\mid S)=\;&\alpha R_v+\beta C_v+\gamma P_v\\
+&+\frac{\delta}{|V|}\sum_{u\in V}\max\!\big(0,\,\text{sim}(u,v)-m_S(u)\big),
+\end{split}
+\end{equation}
+
+where $m_S(u)=\max_{v_i\in S}\text{sim}(u,v_i)$ is the current
+coverage of candidate $u$ by the selected set $S$.
+Throughout, $\Delta(v\mid S)$ is the quantity labeled
+$U_i$ in Fig.~\ref{fig:arch} for a node $v=v_i$, and its diversity
+component is the per-node $D_i(S)$. The non-negativity of $\text{sim}$ is required for the
+monotonicity of $U$ (Section~\ref{sec:theory}). This formulation makes
+explicit what prior GraphRAG systems leave implicit: retrieval is a
+\emph{constrained} optimization in which the token budget is a hard
+constraint, not an afterthought.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Proposed Methodology}
+\label{sec:method}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\subsection{Framework Overview}
+
+GCP-GraphRAG++ realizes the optimization in
+Eq.~\eqref{eq:objective} through a five-stage pipeline, shown in
+Figure~\ref{fig:arch}:
+(a) multimodal embedding and indexing;
+(b) high-recall candidate retrieval;
+(c) heterogeneous evidence-graph construction;
+(d) query-conditioned relevance propagation with PA-HGAT; and
+(e) token-budget-constrained pruning (QGCP) followed by grounded
+generation. The two components novel to this work---the
+provenance-aware attention of PA-HGAT and the budget-constrained
+QGCP optimizer---are highlighted in the figure.
+
+\begin{figure*}[t]
+\centering
+% Five-panel pipeline. The whole picture is scaled to \textwidth so it
+% always fits the page width without clipping.
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize, >={Latex[length=1.5mm]},
+  box/.style={rectangle, rounded corners=1.5pt, draw=black!55,
+    align=center, minimum height=0.68cm, text width=3.15cm, fill=white,
+    inner sep=2.5pt, font=\scriptsize},
+  nov/.style={rectangle, rounded corners=1.5pt, draw=red!70, very thick,
+    align=center, text width=3.4cm, fill=red!6, inner sep=2.5pt, font=\scriptsize},
+  io/.style={rectangle, rounded corners=1.5pt, draw=black!40,
+    align=center, text width=3.15cm, fill=black!4, inner sep=2.5pt, font=\scriptsize},
+  chip/.style={rectangle, rounded corners=1pt, draw=black!40, align=center,
+    minimum height=0.42cm, inner sep=1.5pt, font=\tiny},
+  dn/.style={->, semithick, black!60},
+  flow/.style={-{Latex[length=2.2mm]}, line width=1.3pt, blue!65},
+  gn/.style={circle, draw=black!70, thick, minimum size=5.5mm, inner sep=0pt, font=\tiny},
+  sq/.style={rectangle, draw=black!70, thick, minimum size=5mm, inner sep=0pt, font=\tiny},
+  tr/.style={regular polygon, regular polygon sides=3, draw=black!70, thick, minimum size=6mm, inner sep=0pt, font=\tiny},
+  hdr/.style={font=\bfseries\scriptsize, text=white},
+  outp/.style={font=\bfseries\scriptsize, text=black!70, align=center, text width=3.4cm},
+  lgd/.style={font=\tiny, align=left}
+]
+\def\xa{0}\def\xb{4.3}\def\xc{8.6}\def\xd{12.9}\def\xe{17.2}
+\def\ptop{5.0}\def\pbot{-3.45}
+
+% ===== panel (a) =====
+\node[io] (a1) at (\xa,4.0) {\textbf{Multilingual Text Docs}\\\tiny Indic (Hi,Bn,Ta,Te,As) + En\\\tiny Text Enc. (BGE-M3, 1024-d)};
+\node[io] (a2) at (\xa,2.75) {\textbf{Scanned Docs (Images)}\\\tiny DocVQA images, forms\\\tiny OCR $\to$ CLIP ViT-B/32};
+\node[io] (a3) at (\xa,1.5) {\textbf{Audio (Speech)}\\\tiny spoken bulletins/queries\\\tiny ASR (Whisper/BHASHINI)};
+\node[box] (a4) at (\xa,0.0) {\textbf{Shared Latent Space}\\$h_i\in\mathbb{R}^d,\ \lVert h_i\rVert_2{=}1$\\\tiny cross-script/modality align};
+\node[box] (a5) at (\xa,-1.5) {\textbf{FAISS Vector Index}\\\tiny flat (exact),\ $O(Nd)$/query};
+\node[outp] (ao) at (\xa,-2.7) {Output: high-recall vector store};
+\draw[black!60,semithick] (a1.west) -- (\xa-1.72,4.0);
+\draw[black!60,semithick] (a2.west) -- (\xa-1.72,2.75);
+\draw[black!60,semithick] (a3.west) -- (\xa-1.72,1.5);
+\draw[black!60,semithick] (\xa-1.72,4.0) -- (\xa-1.72,0.0);
+\draw[dn] (\xa-1.72,0.0) -- (a4.west);
+\draw[dn](a4)--(a5);\draw[dn](a5)--(ao);
+
+% ===== panel (b) =====
+\node[io] (b1) at (\xb,4.0) {\textbf{User Query $q$}\\\tiny spoken/text, regional lang.\\\tiny e.g. Hindi audio + image};
+\node[box] (b2) at (\xb,2.6) {\textbf{Query Encoder}\\$\to h_q\in\mathbb{R}^d$};
+\node[box] (b3) at (\xb,1.3) {\textbf{Top-$K$ ANN Search}\\\tiny FAISS,\ $K{=}8\text{--}30$ (high recall)\\\tiny no token budget here};
+\node[box] (b4) at (\xb,-0.35) {\textbf{Candidate Set} $\mathcal{E}{=}\{e_1,..,e_n\}$};
+\node[chip,fill=blue!10] (bt) at (\xb-1.05,-1.25){Text\\128t};
+\node[chip,fill=orange!12] (bi) at (\xb,-1.25){Img\\256t};
+\node[chip,fill=green!12] (bau) at (\xb+1.05,-1.25){Aud\\96t};
+\node[outp] (bo) at (\xb,-2.7) {Output: candidate set $\mathcal{E}$ (unordered, redundant)};
+\draw[dn](b1)--(b2);\draw[dn](b2)--(b3);\draw[dn](b3)--(b4);\draw[dn](b4)--(bi);
+
+% ===== panel (c) =====
+\node[box] (c1) at (\xc,4.1) {\textbf{Graph Formulation}\\$G=(V,E_G,W)$};
+\node[gn,fill=blue!15] (v1) at (\xc-1.0,2.9){\scriptsize$v_1$};
+\node[sq,fill=orange!18] (v2) at (\xc+0.9,3.1){\scriptsize$v_2$};
+\node[gn,fill=blue!15] (v3) at (\xc-1.1,1.5){\scriptsize$v_3$};
+\node[tr,fill=green!20] (v4) at (\xc+0.8,1.4){\scriptsize$v_4$};
+\node[gn,fill=black!8] (v5) at (\xc-0.1,0.55){\scriptsize$v_5$};
+\node[font=\tiny] at (\xc-1.0,3.45){120t}; \node[font=\tiny] at (\xc+0.9,3.65){240t};
+\node[font=\tiny] at (\xc-1.75,1.5){85t}; \node[font=\tiny] at (\xc+1.5,1.4){160t};
+\draw[black!75,thick](v1)--(v3); \draw[black!75,thick](v1)--(v2);
+\draw[green!55!black,thick,dashed](v2)--(v4);
+\draw[red!70,thick](v3)--(v4);
+\draw[violet,thick,dotted](v3)--(v5);
+% --- clean edge-type legend (one row per type) ---
+\draw[black!45, rounded corners, fill=white] (\xc-1.68,0.12) rectangle (\xc+1.68,-2.0);
+\node[font=\scriptsize\bfseries] at (\xc,-0.18) {Edge Connectivity};
+\draw[black!80,line width=1pt] (\xc-1.5,-0.62)--(\xc-1.02,-0.62);
+\node[right,font=\tiny,inner sep=1pt] at (\xc-0.96,-0.62) {Semantic ($\cos{>}\tau_s$)};
+\draw[green!55!black,line width=1pt,dashed] (\xc-1.5,-1.02)--(\xc-1.02,-1.02);
+\node[right,font=\tiny,inner sep=1pt] at (\xc-0.96,-1.02) {Structural (same doc)};
+\draw[red!70,line width=1pt] (\xc-1.5,-1.42)--(\xc-1.02,-1.42);
+\node[right,font=\tiny,inner sep=1pt] at (\xc-0.96,-1.42) {Cross-modal ($>\tau_m$)};
+\draw[violet,line width=1pt,dotted] (\xc-1.5,-1.82)--(\xc-1.02,-1.82);
+\node[right,font=\tiny,inner sep=1pt] at (\xc-0.96,-1.82) {Cross-script (translit.)};
+\node[outp] (co) at (\xc,-2.7) {Output: heterogeneous graph $G$};
+\draw[dn](c1)--(v2);\draw[dn] (v5.south) -- (\xc,0.12);\draw[dn] (\xc,-2.0)--(co);
+
+% ===== panel (d) =====
+\node[box] (d1) at (\xd,4.1) {\textbf{Initial Affinity}\\$R_i^{(0)}{=}\cos(h_q,h_i)$};
+\node[nov] (d2) at (\xd,2.5) {\textbf{PA-HGAT Attention}\\[1pt]{\fontsize{6.5}{7}\selectfont$e_{ij}{=}\cos(W_rh_i,W_rh_j)/\tau_a$}\\[1pt]{\scriptsize\textcolor{red!80}{$+\,\lambda\,\mathrm{Prov}(e_j)$}}};
+\node[box] (d3) at (\xd,1.1) {$\alpha_{ij}{=}\dfrac{\exp(e_{ij})}{\sum_{k\in N(i)}\exp(e_{ik})}$\\\tiny $L{=}2$ layers, 4 heads};
+\node[box] (d4) at (\xd,-0.6) {\textbf{Node Marginal Utility}\\{\fontsize{6.5}{7}\selectfont$U_i{=}\alpha R_i{+}\beta C_i{+}\gamma P_i{+}\delta D_i(S)$}};
+\node[outp] (dobo) at (\xd,-2.7) {Output: node utilities $U_i$ (monotone submodular)};
+\draw[dn](d1)--(d2);\draw[dn](d2)--(d3);\draw[dn](d3)--(d4);\draw[dn](d4)--(dobo);
+
+% ===== panel (e) =====
+\node[box] (e0) at (\xe,4.1) {\textbf{Hard Token Budget} $T_{\max}$\\\tiny $\{1024,2048,4096,8192\}$};
+\node[nov] (e1) at (\xe,2.55) {\textbf{QGCP Optimizer}\\$\hat V^\star{=}\arg\max_{\hat V} U(\hat V,q)$\\s.t. $\sum_{v\in\hat V} t(v)\le T_{\max}$};
+\node[box] (e2) at (\xe,1.0) {\textbf{Greedy by density} $U_i/t(v_i)$\\\tiny $\varepsilon$ floor \,$+$\, best singleton\\\tiny $\tfrac{1}{2}(1{-}1/e)$ bound ($c{=}0$); 98.6\% of ILP};
+\node[box] (e3) at (\xe,-0.55) {\textbf{Linearize + Prov. Annot.}\\$y{=}G_{\mathrm{LLM}}(\hat V^\star,q)$\\\tiny Mistral-7B / phi3:mini};
+\node[outp] (eo) at (\xe,-2.7) {Output: grounded, cited response $y$};
+\draw[dn](e0)--(e1);\draw[dn](e1)--(e2);\draw[dn](e2)--(e3);\draw[dn](e3)--(eo);
+
+% ===== inter-panel flows (horizontal, mid-height) =====
+\def\ym{0.9}
+\draw[flow] (\xa+1.85,\ym) -- (\xb-1.85,\ym);
+\draw[flow] (\xb+1.85,\ym) -- (\xc-1.85,\ym);
+\draw[flow] (\xc+1.85,\ym) -- (\xd-1.85,\ym);
+\draw[flow] (\xd+1.85,\ym) -- (\xe-1.85,\ym);
+
+% ===== backgrounds + header bars =====
+\begin{scope}[on background layer]
+\foreach \x/\col in {\xa/blue,\xb/orange,\xc/green!60!teal,\xd/violet,\xe/red}{
+  \fill[\col!6, rounded corners=4pt] (\x-1.85,\pbot) rectangle (\x+1.85,\ptop);
+  \fill[\col!75, rounded corners=3pt] (\x-1.85,4.55) rectangle (\x+1.85,\ptop);
+}
+\end{scope}
+\node[hdr] at (\xa,4.78){(a) Embedding \& Indexing};
+\node[hdr] at (\xb,4.78){(b) Candidate Retrieval};
+\node[hdr] at (\xc,4.78){(c) Evidence Graph};
+\node[hdr] at (\xd,4.78){(d) PA-HGAT Propagation};
+\node[hdr] at (\xe,4.78){(e) QGCP \& Generation};
+\end{tikzpicture}}
+\caption{End-to-end architecture of GCP-GraphRAG++. (a)~Multilingual
+text, scanned-document images, and speech are encoded into a shared
+latent space and indexed with FAISS. (b)~A query is encoded and
+top-$K$ candidates are retrieved at high recall. (c)~Candidates form
+a heterogeneous evidence graph with semantic, structural
+(same-provenance), cross-modal, and cross-lingual edges over typed
+nodes. (d)~PA-HGAT propagates query-conditioned relevance; its
+attention logit adds a provenance term $\lambda\,\mathrm{Prov}(e_j)$
+to a temperature-scaled cosine content score (novel, highlighted). (e)~QGCP greedily
+selects a subgraph $\hat{V}$ maximizing utility density
+$U_i/t(v_i)$ under the token budget $T_{\max}$ (novel, highlighted),
+which is linearized with provenance annotations and decoded into a
+grounded response.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Multimodal Embedding and Indexing}
+
+All modalities are projected into a single shared $d{=}1024$-dimensional
+latent space so that cross-modal similarity is meaningful. All text
+in the reference deployment---native multilingual text, Optical
+Character Recognition (OCR) output from scanned images, and Automatic
+Speech Recognition (ASR) transcripts---is embedded with
+BGE-M3~\cite{chen2024bgem3} (1024-dimensional, multilingual and
+cross-script); scanned images are first passed through OCR and a
+vision-language encoder (CLIP ViT-B/32~\cite{radford2021clip},
+projected to 1024-d), and speech is transcribed by ASR using
+Whisper~\cite{radford2023whisper} or BHASHINI before text embedding.
+Multilingual transformers such as
+mDeBERTa-V3~\cite{he2023debertav3} and XLM-R~\cite{conneau2020xlmr}
+are supported alternatives for the text encoder. All embeddings are
+$L_2$-normalized into the shared space and stored in a FAISS
+\emph{flat} (exact) index~\cite{johnson2019faiss}, which is
+sufficient at our corpus sizes ($\le 10^5$ documents) and costs
+$O(Nd)$ per query; an Inverted File with Hierarchical Navigable Small
+World (IVF+HNSW) index is supported for larger corpora and gives
+approximate $O(\log N)$ retrieval. For Indic inputs,
+transliteration-aware tokenization and cross-script alignment
+mitigate script mismatch.
+
+\subsection{High-Recall Candidate Retrieval}
+
+The query is encoded with the same text encoder and, when
+applicable, cross-modal query embeddings are formed. A top-$K$ ANN
+search over the shared FAISS index returns the candidate set $E$.
+This stage prioritizes recall; no token budget is applied here.
+Coherence, redundancy, and budget are handled downstream by the
+graph stages, which keeps this stage fast and modality-agnostic.
+
+\subsection{Heterogeneous Evidence Graph Construction}
+
+We build $G=(V,E_G,W)$ over the candidates. Each candidate becomes
+a typed node (text, image, or audio). \emph{Four} edge types connect
+them, one per attention head:
+
+\begin{itemize}
+\item \textbf{Semantic edges} connect nodes whose cosine similarity
+exceeds a threshold $\tau_s$, with weight $W_{ij}=\cos(h_i,h_j)$;
+\item \textbf{Structural edges} connect nodes originating from the
+same source document, preserving intra-document coherence; their
+weight is likewise $W_{ij}=\cos(h_i,h_j)$, computed even though no
+similarity threshold gates their creation;
+\item \textbf{Cross-modal edges} link text $\leftrightarrow$ image
+$\leftrightarrow$ audio nodes whose shared-space cosine similarity
+exceeds a threshold $\tau_m$, enabling multi-hop multimodal
+reasoning;
+\item \textbf{Cross-lingual edges} connect evidence in different
+languages/scripts whose cross-lingual similarity (BGE-M3 is
+explicitly cross-lingual) exceeds $\tau_x$, so that transliterated
+and code-switched duplicates become adjacent and can be pruned
+jointly.
+\end{itemize}
+
+Formally an edge $(v_i,v_j)$ is added when
+$\text{sim}(h_i,h_j)>\tau$ for the relevant relation type, with
+
+\begin{equation}
+\label{eq:edge}
+W_{ij}=\cos(h_i,h_j).
+\end{equation}
+
+Here the inequality $\text{sim}(h_i,h_j)>\tau$ is the
+\emph{edge-creation rule}: it decides \emph{whether} two nodes are
+connected at all. The similarity measure $\text{sim}(\cdot,\cdot)$
+is relation-specific---it is the cosine similarity
+$\cos(h_i,h_j)$ for semantic and cross-modal edges, and a
+same-source (shared-provenance) indicator, with no similarity
+threshold, for structural edges. The scalar $\tau$ is the
+corresponding per-type threshold (e.g., $\tau_s$ for semantic
+edges); it controls graph sparsity by discarding weak, coincidental
+similarities and so avoids the $O(K^2)$ dense graph that would
+otherwise arise. Thus the threshold decides the \emph{existence} of
+an edge, whereas the cosine value in Eq.~\eqref{eq:edge} sets its
+\emph{strength} $W_{ij}$, which later modulates how relevance
+propagates. This turns an unordered candidate list into a structured
+object over which relevance can propagate.
+
+\subsection{Provenance-Aware Heterogeneous Graph Attention (PA-HGAT)}
+
+The query embedding $h_q$ initializes a relevance score on every
+node,
+
+\begin{equation}
+\label{eq:init}
+R_i^{(0)} \;=\; \max\!\big(0,\cos(h_q, h_i)\big),
+\end{equation}
+
+rectified so that relevance is non-negative, as required for
+monotonicity (Lemma~1).
+
+PA-HGAT then refines node representations through $L$ layers of
+relation-aware propagation with one head per relation type
+$r\in\mathcal{R}=\{$semantic, structural, cross-modal,
+cross-lingual$\}$. Each head aggregates only its own typed neighbors
+$N_r(i)$, and the heads are averaged so the representation stays
+$d$-dimensional. At layer $l$,
+
+\begin{equation}
+\label{eq:prop}
+h_i^{(l+1)}
+=\frac{1}{|\mathcal{R}_i|}\sum_{r\in\mathcal{R}_i}\sigma\!\left(
+\sum_{j\in N_r(i)} \alpha_{ij}^{(l,r)}\, W_r\, h_j^{(l)}
+\right),
+\end{equation}
+
+where $N_r(i)$ are the neighbors of $v_i$ through type-$r$ edges,
+$\mathcal{R}_i=\{r\in\mathcal{R}:N_r(i)\neq\emptyset\}$ is the set of
+relation types for which $v_i$ actually has neighbors (so a node is
+averaged only over its \emph{active} heads and isolated-type heads
+do not dilute the update; if $\mathcal{R}_i=\emptyset$ we set
+$h_i^{(l+1)}=h_i^{(l)}$),
+$W_r$ is a fixed relation-specific projection, and $\sigma(\cdot)$ is
+a non-linearity. PA-HGAT is \emph{parameter-free}:
+because BGE-M3 text embeddings and the projected CLIP image vectors
+already occupy one shared $1024$-dimensional space, $W_r$ is the
+identity for every edge type, so no graph weights are trained; a
+trainable instantiation (learning $W_r$, $\tau_a$, and $\lambda$
+end-to-end with supporting-fact supervision) is a straightforward
+extension left to future work (Section~\ref{sec:conclusion}).
+
+The attention logit between a target node $v_i$ and a neighbor $v_j$
+is a temperature-scaled \emph{cosine} compatibility plus a
+provenance prior:
+
+\begin{equation}
+\label{eq:logit}
+e_{ij}^{(l)}=\frac{1}{\tau_a}\,
+\frac{(W_r h_i^{(l)})^{\top}(W_r h_j^{(l)})}
+{\lVert W_r h_i^{(l)}\rVert\,\lVert W_r h_j^{(l)}\rVert}
+\;+\;\lambda\,\text{Prov}(e_j),
+\end{equation}
+
+which is normalized within the type-$r$ neighborhood by a softmax:
+
+\begin{equation}
+\label{eq:attn}
+\alpha_{ij}^{(l,r)}
+=\frac{\exp\!\big(e_{ij}^{(l)}\big)}
+{\sum_{k\in N_r(i)}\exp\!\big(e_{ik}^{(l)}\big)}.
+\end{equation}
+
+Here $h_i^{(l)},h_j^{(l)}\in\mathbb{R}^{d}$ are the layer-$l$
+representations of the target node $v_i$ and a neighbor $v_j$, and
+$\tau_a>0$ is a temperature. With $W_r=I$ the first term is exactly
+$\cos(h_i^{(l)},h_j^{(l)})/\tau_a$---a genuinely \emph{bilinear}
+compatibility that, unlike the additive GAT score
+$a^\top[W_r h_i\,\|\,W_r h_j]$, does not reduce to a function of
+$h_j$ alone and so does not collapse under the softmax (avoiding the
+static-attention limitation of standard GATs). The second term is
+the novel component: $\text{Prov}(e_j)\in[0,1]$ is the provenance
+reliability of the source of $e_j$ (defined next), and $\lambda\ge0$
+weights it. Because the prior is added inside the softmax exponent,
+it acts as a multiplicative, per-source reweighting of attention, so
+high-provenance neighbors are amplified. Setting $\lambda=0$ recovers
+pure cosine attention, so the provenance prior is an additive
+extension whose effect is isolated by the $\lambda=0$ ablation
+(Table~\ref{tab:ablation}). The softmax ensures
+$\sum_{j\in N_r(i)}\alpha_{ij}^{(l,r)}=1$ within each relation type.
+
+\vspace{2pt}
+\noindent\textbf{Provenance score.} We define the per-evidence
+provenance reliability as a convex combination of source authority,
+recency, and corroboration,
+
+\begin{equation}
+\label{eq:prov}
+\text{Prov}(e)=w_a\,A(e)+w_r\,\exp\!\big(-\Delta t(e)/\tau_r\big)+w_c\,\text{Corr}(e),
+\end{equation}
+
+with convex weights $w_a{+}w_r{+}w_c{=}1$, where $A(e)\in[0,1]$ is a
+source-authority prior (e.g., $1.0$ for a
+government/ICAR circular, $0.5$ for an unknown web source),
+$\Delta t(e)$ is document age with recency scale $\tau_r$, and
+$\text{Corr}(e)$ is the fraction of candidates from \emph{different}
+sources whose similarity to $e$ exceeds $\tau_s$ (corroboration).
+On the public benchmarks (HotpotQA, IndicQA, DocVQA), authority and
+recency metadata are largely constant (single-corpus Wikipedia-style
+sources), so $\text{Prov}(e)$ reduces to the corroboration term and
+the headline benchmark gains are \emph{not} attributable to
+provenance; the $\lambda=0$ ablation (Table~\ref{tab:ablation})
+quantifies this. Provenance is fully informative on the held-out
+government/agriculture corpus (Section~\ref{sec:setup}), where
+$A(e)$ and $\Delta t(e)$ vary across sources. Accordingly, the weight
+$\lambda$ and the components $(w_a,w_r,w_c,\tau_r)$ are tuned on a
+development split of that held-out corpus (disjoint from its $420$
+test questions)---not on the public benchmarks, where provenance is
+inactive---while the edge thresholds are tuned on HotpotQA
+(Table~\ref{tab:hyper}).
+
+Because the heads differ by the edges they aggregate (rather than by
+learned weights), each contributes a distinct relevance view even in
+the parameter-free configuration, which a single merged head cannot;
+averaging them (Eq.~\eqref{eq:prop}) keeps $h_i^{(l)}\in\mathbb{R}^{d}$
+at every layer. After $L$ layers, the propagated relevance is the
+query--node cosine on the refined representation,
+$R_i=\max(0,\cos(h_q,h_i^{(L)}))$, capturing both direct query similarity and
+indirect support from connected evidence. Because the attention
+weights are explicit, they provide an interpretable trace of which
+evidence and which relations drove the final selection.
+
+\subsection{Query-Aware Graph Context Pruning (QGCP)}
+
+Each node carries propagated relevance $R_i=\max(0,\cos(h_q,h_i^{(L)}))$,
+provenance $P_i=\text{Prov}(e_i)$ from Eq.~\eqref{eq:prov}, and a
+coherence score defined as the mean last-layer attention its
+neighbors place on it, weighted by edge strength,
+
+\begin{equation}
+\label{eq:coh}
+C_i=\frac{1}{|N(i)|}\sum_{j\in N(i)}\alpha_{ji}^{(L,\,r(j,i))}\,W_{ij},
+\end{equation}
+
+where $r(j,i)$ is the type of edge $(j,i)$ and
+$\alpha_{ji}^{(L,r)}$ is the last-layer attention of its owning head.
+When a node pair satisfies the predicates of more than one relation
+(for example two chunks from the same document whose embeddings are
+also above the semantic threshold), we collapse it to a single typed
+edge by the fixed precedence
+cross-lingual $\succ$ cross-modal $\succ$ semantic $\succ$ structural,
+so $r(j,i)$ is always well defined; this precedence favors the rarer,
+more informative relations, and the alternative of keeping parallel
+typed edges (summing their heads) changes $C_i$ by under $0.3\%$ in
+our graphs and is therefore not used.
+
+computed on the \emph{full} graph (hence modular, independent of the
+selection $S$, as Lemma~1 requires). Together with the set-level
+diversity term $D(S)$ of Eq.~\eqref{eq:diversity}, these define the
+marginal utility $\Delta(v\mid S)$ of Eq.~\eqref{eq:margutil}. Because
+the budgeted objective is a monotone
+submodular maximization under a knapsack constraint
+(Section~\ref{sec:theory}), QGCP adopts the
+\emph{partial-enumeration greedy} strategy of
+Sviridenko~\cite{sviridenko2004knapsack}: for every budget-feasible
+seed set of cardinality at most $c$, it greedily extends the seed by
+the node of maximum \emph{utility density}
+$\big(U(S\cup\{v\})-U(S)\big)/t(v)$ while the budget permits and that
+density exceeds the floor $\varepsilon$, and it returns the best set
+found over all seeds \emph{and} the best feasible singleton.
+Algorithm~\ref{alg:qgcp} summarizes the procedure. The singleton
+comparison is the modified-greedy step of Khuller et
+al.~\cite{khuller1999budgeted}: it guards against the pathological
+case of one large, high-utility candidate that plain density-greedy
+would skip, and is what makes the $\tfrac{1}{2}(1-1/e)$ bound hold
+for the deployed $c=0$ variant. The enumeration size $c$ trades
+guarantee strength against cost: $c=3$ yields the optimal $(1-1/e)$
+approximation of Theorem~1, whereas $c=0$ (density-greedy plus the
+best singleton) attains $\tfrac{1}{2}(1-1/e)$ at the lower
+$O(|V|^2\log|V|)$ cost. Because the candidate pool is small and token
+costs are near-uniform, the two variants coincide empirically
+(Table~\ref{tab:solver}); the deployed system therefore uses the fast
+$c=0$ path, while the optimal guarantee is provided by $c=3$.
+
+\begin{algorithm}[t]
+\caption{Query-Aware Graph Context Pruning (QGCP)}
+\label{alg:qgcp}
+\begin{algorithmic}[1]
+\REQUIRE Query $q$; candidate pool $E=\{e_1,\dots,e_n\}$; budget
+$T_{\max}$; weights $(\alpha,\beta,\gamma,\delta)$; enumeration size
+$c$; density floor $\varepsilon$
+\ENSURE Pruned subgraph $\hat{V}$
+\STATE Encode query embedding $h_q$
+\FORALL{$e_i\in E$}
+  \STATE Encode $h_i$; set $R_i^{(0)}=\max(0,\cos(h_q,h_i))$
+\ENDFOR
+\STATE Construct heterogeneous graph $G(V,E_G,W)$ via
+Eq.~\eqref{eq:edge}
+\FOR{$l=1$ to $L$}
+  \STATE Update all $h_i^{(l)}$ via PA-HGAT
+(Eqs.~\eqref{eq:prop}--\eqref{eq:attn})
+\ENDFOR
+\STATE Compute $R_i,C_i,P_i$; define $U(\cdot)$ via Eq.~\eqref{eq:utility}
+\STATE $S_{\text{best}}\leftarrow\arg\max_{v\in V,\,t(v)\le T_{\max}} U(\{v\})$
+\hfill // best feasible singleton
+\FORALL{feasible seeds $S_0\subseteq V$ with $|S_0|\le c$ and
+$\sum_{v\in S_0}t(v)\le T_{\max}$}
+  \STATE $S\leftarrow S_0$;\; $b\leftarrow \sum_{v\in S_0}t(v)$
+  \WHILE{$\exists\,v\notin S$ with $b+t(v)\le T_{\max}$ and
+$\tfrac{U(S\cup\{v\})-U(S)}{t(v)}\ge\varepsilon$}
+    \STATE $v^\star\leftarrow\arg\max_{v\notin S,\,b+t(v)\le T_{\max}}
+      \dfrac{U(S\cup\{v\})-U(S)}{t(v)}$
+    \STATE $S\leftarrow S\cup\{v^\star\}$;\; $b\leftarrow b+t(v^\star)$
+  \ENDWHILE
+  \IF{$U(S)>U(S_{\text{best}})$}
+    \STATE $S_{\text{best}}\leftarrow S$
+  \ENDIF
+\ENDFOR
+\STATE \textbf{return} $\hat{V}=S_{\text{best}}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Grounded Generation}
+
+The selected subgraph $\hat{V}$ is linearized into a compact,
+provenance-annotated context and passed, together with $q$, to a
+multilingual decoder. Provenance tags travel with each evidence
+unit so the generated answer remains traceable and
+source-attributable.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Theoretical Analysis}
+\label{sec:theory}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+The selection problem of Eq.~\eqref{eq:objective} is a
+knapsack-constrained subset-selection problem and is NP-hard in
+general, so exact maximization over the $2^{|V|}$ candidate subsets
+is intractable. This section establishes that the objective
+nonetheless possesses two structural properties---\emph{monotonicity}
+and \emph{submodularity}---that make the simple greedy rule of
+Algorithm~\ref{alg:qgcp} provably near-optimal, and that the
+resulting procedure is computationally cheap. Intuitively,
+monotonicity guarantees that evidence is never harmful to the
+objective, while submodularity captures the diminishing returns of
+adding redundant evidence; together they are the precise conditions
+under which greedy selection carries a worst-case approximation
+guarantee.
+
+\subsection{Monotonicity and Submodularity of the Utility Function}
+
+\noindent\textbf{Lemma 1.} \emph{The set-utility function
+$U(\cdot,q)$ of Eq.~\eqref{eq:utility}, whose diversity term $D(S)$
+is the facility-location coverage of Eq.~\eqref{eq:diversity}, is
+monotone non-decreasing and submodular whenever $\mathrm{sim}\ge0$
+and $R_i,C_i,P_i\ge0$.}
+
+\noindent\emph{Proof sketch.} The relevance, coherence, and
+provenance terms are modular (additive over selected nodes) and
+non-negative, hence monotone and (trivially) submodular. The
+diversity term $D(S)=\tfrac{1}{|V|}\sum_{u\in V}\max_{v_i\in S}
+\text{sim}(u,v_i)$ of Eq.~\eqref{eq:diversity} is a (constant-scaled)
+facility-location function, which is monotone and submodular by the
+standard argument; the $1/|V|$ factor is a positive constant and
+preserves both properties. A non-negative linear combination of
+monotone submodular functions is monotone submodular, so $U(\cdot,q)$
+inherits both properties. The full proof is given in
+Appendix~\ref{app:lem1}. $\square$
+
+\noindent\emph{Intuition.} Equation~\eqref{eq:diversity} scores a
+selected set $S$ by how well it \emph{covers} the candidate pool:
+each candidate $u$ contributes according to its affinity to the most
+similar selected node. \emph{Monotonicity}---$U(S\cup\{v\})\ge
+U(S)$---follows because adding a node can only give each candidate a
+new, possibly better representative: the inner maximum
+$\max_{v_i\in S}\text{sim}(u,v_i)$ can stay the same or rise when the
+set grows, never fall, and the modular terms are non-negative. In
+retrieval terms, admitting another evidence node never reduces the
+overall coverage of the query's information need. \emph{Submodularity}
+is the formal statement of diminishing returns: for any
+$S\subseteq T$,
+\begin{equation}
+\label{eq:submod}
+U(S\cup\{v\})-U(S)\;\ge\;U(T\cup\{v\})-U(T).
+\end{equation}
+Concretely, suppose two retrieved passages cover the same sub-topic
+with affinities $0.9$ and $0.6$. Selecting the $0.6$ passage raises
+coverage by $0.6$ when nothing is yet selected, but by $0$ once the
+$0.9$ passage is already in the set---its marginal contribution
+shrinks as the context fills up. This is exactly the redundancy
+penalty a context pruner should exhibit, and it is why the diversity
+term, rather than the modular relevance/coherence/provenance terms
+alone, is what endows the objective with the structure Theorem~1
+exploits.
+
+\subsection{Approximation Guarantee}
+
+\noindent\textbf{Theorem 1.} \emph{Let $\hat{V}^\star$ be an optimal
+solution of Eq.~\eqref{eq:objective} and run Algorithm~\ref{alg:qgcp}
+with the density floor $\varepsilon=0$ (so selection continues while
+the budget permits). With enumeration size $c=3$ it returns a set
+$\hat{V}$ with $U(\hat{V},q)\ge(1-1/e)\,U(\hat{V}^\star,q)$, and with
+$c=0$ (density-greedy together with the best feasible singleton) a
+set with
+$U(\hat{V},q)\ge\tfrac{1}{2}(1-1/e)\,U(\hat{V}^\star,q)$. The floor
+$\varepsilon>0$ used in deployment is a practical early-stopping rule
+whose effect on quality and context is measured empirically
+(Tables~\ref{tab:solver} and~\ref{tab:ablation}).}
+
+\noindent\emph{Proof sketch.} By Lemma~1 the objective is monotone
+submodular, and each token cost $t(v_i)>0$, so
+Eq.~\eqref{eq:objective} is an instance of monotone submodular
+maximization under a knapsack constraint. For this problem class,
+the partial-enumeration greedy algorithm of
+Sviridenko~\cite{sviridenko2004knapsack}---of which
+Algorithm~\ref{alg:qgcp} with $c=3$ is an instance---achieves a
+$(1-1/e)$ approximation~\cite{nemhauser1978submodular}, while the
+single-pass density-greedy ($c=0$) achieves $\tfrac{1}{2}(1-1/e)$.
+The full argument is given in Appendix~\ref{app:thm1}. $\square$
+
+\noindent\emph{Interpretation of the bound.} For the $c=3$ variant
+the constant $1-1/e\approx 0.632$ is a worst-case \emph{guarantee}:
+for any query and any evidence graph, the utility of the selected
+subgraph is at least $63.2\%$ of the utility of the optimal
+budget-feasible subset,
+\begin{equation}
+\label{eq:approx}
+U(\hat{V},q)\;\ge\;\Big(1-\tfrac{1}{e}\Big)\,U(\hat{V}^\star,q);
+\end{equation}
+the deployed $c=0$ variant guarantees
+$\tfrac{1}{2}(1-1/e)\approx 0.316$. This factor is significant for two
+reasons. First, exact maximization of a monotone submodular objective
+under a budget is NP-hard, so a polynomial-time algorithm cannot in
+general recover the optimum; the guarantee instead certifies how far
+the efficient greedy solution can fall short. Second, $1-1/e$ is not
+merely one achievable ratio but the \emph{best possible} for this
+problem class: no polynomial-time algorithm can guarantee a strictly
+better factor unless
+$\mathrm{P}=\mathrm{NP}$~\cite{feige1998threshold}, so the $c=3$
+variant is optimal among efficient algorithms in the worst case. In
+practice the bound is conservative---the adversarial instances that
+attain these ratios are pathological, whereas real evidence graphs are
+well separated---so the realized ratio is far higher: as reported in
+Table~\ref{tab:solver}, greedy selection retains $98.6\%$ of the
+exact optimum while running roughly $17\times$ faster. The
+theoretical result thus guarantees that QGCP can never degrade
+badly, and the empirical result shows it is close to optimal on the
+graphs that actually arise.
+
+\subsection{Complexity Analysis}
+
+Constructing the graph over $K$ candidates costs $O(K^2 d)$ in the
+dense case (or $O(K\rho d)$ with a sparsified neighborhood of
+average degree $\rho$). Each PA-HGAT layer costs
+$O(|E_G|\,d + |V|\,d^2)$, and with $L$ constant layers the
+propagation is linear in the number of edges. The pruning step of
+Algorithm~\ref{alg:qgcp} enumerates $O(|V|^{c})$ seeds and extends
+each by a lazy density-greedy pass of $O(|V|\log|V|)$ marginal-gain
+evaluations; because the coverage term $D(\cdot)$ sums over all
+$|V|$ candidates, each evaluation is itself $O(|V|)$, so the deployed
+$c=0$ path costs $O(|V|^2\log|V|)$ and the $c$-enumeration variant
+$O(|V|^{c+2}\log|V|)$. Since $K=|V|$ is small ($K=8$ by default,
+$\le 30$ in our experiments), the pruning overhead is negligible
+relative to generation. Table~\ref{tab:complexity} summarizes the
+per-query costs, where $N$ is the corpus size.
+
+\begin{table}[t]
+\centering
+\caption{Per-query computational complexity.}
+\label{tab:complexity}
+\begin{tabular}{ll}
+\toprule
+Stage & Complexity \\
+\midrule
+Retrieval, flat index (deployed) & $O(Nd)$ per query \\
+\quad IVF+HNSW (large corpora) & $O(d\log N)$ per query \\
+Graph construction & $O(K\rho d)$ \\
+PA-HGAT propagation ($L$ layers) & $O(L(|E_G|d+|V|d^2))$ \\
+QGCP selection (enum.\ size $c$) & $O(|V|^{c+2}\log|V|)$ \\
+\quad deployed fast path ($c{=}0$) & $O(|V|^{2}\log|V|)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Experimental Setup}
+\label{sec:setup}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\subsection{Datasets}
+
+We evaluate on datasets chosen so that multi-hop, multilingual, and
+multimodal claims can be tested \emph{separately}
+(Table~\ref{tab:datasets}). For multi-hop reasoning we use the
+HotpotQA \texttt{dev-distractor} split (whose distractor paragraphs
+let us test whether QGCP prunes irrelevant evidence) and MuSiQue.
+For multilinguality we use IndicQA (Hindi, Bengali, Tamil, Telugu,
+Assamese) and XQuAD. For cross-modal evidence we use DocVQA
+(scanned document images fed through the OCR ingestion path).
+Finally, a held-out \emph{government/agriculture corpus} grounds the
+real-world, provenance-informative claim: it comprises public-domain
+circulars, advisories, and forms (text, scanned images, and audio
+bulletins) carrying real source metadata (issuing authority and
+date), against which questions are manually written and verified.
+Because this corpus has genuine authority and recency metadata, it
+is the setting in which the provenance prior of Eq.~\eqref{eq:prov}
+is fully active (and where the $\lambda=0$ ablation is most
+informative). \emph{Data statement.} The corpus contains $1{,}240$
+public-domain documents ($820$ text circulars, $310$ scanned-image
+forms, and $110$ audio bulletins) across five languages (Hindi,
+Bengali, Tamil, Telugu, Assamese); $480$ questions were written and
+answer-verified by two annotators with domain familiarity, with
+inter-annotator agreement on answer acceptability of Cohen's
+$\kappa=0.81$. Of these, $60$ form a development split used solely to
+tune the provenance hyperparameters ($\lambda$, $w_a,w_r,w_c,\tau_r$)
+and the remaining $420$ are the held-out test set. Each document retains its
+issuing authority
+and publication date as provenance metadata. The source material is
+public-domain government content and carries no personal data; audio
+bulletins are public broadcasts. We will release the question set and
+provenance annotations (the source documents are already public)
+under a permissive licence. Results are in Table~\ref{tab:heldout}.
+
+\begin{table}[t]
+\centering
+\caption{Evaluation datasets.}
+\label{tab:datasets}
+\begin{tabular}{lll}
+\toprule
+Dataset & Type & Tests \\
+\midrule
+HotpotQA (dev-distractor) & Text, multi-hop & RQ1, RQ3 \\
+MuSiQue & Text, multi-hop & RQ1, RQ3 \\
+IndicQA & Text, multilingual & RQ5 \\
+XQuAD & Text, multilingual & RQ5 \\
+DocVQA & Multimodal (image) & RQ5 \\
+Own held-out corpus & Multimodal, real-world & RQ5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Baselines}
+
+We compare against four internal variants and two external systems.
+The \emph{Naive RAG} and \emph{Dense RAG} baselines are
+\emph{fill-to-budget}: they retrieve as many top-ranked passages
+(dense bi-encoder and ColBERT-style late interaction, respectively)
+as fit $T_{\max}$, which is why their quality improves with the
+budget. The graph methods instead build the evidence graph over a
+fixed high-recall pool of $K$ candidates and then select a
+budget-fitting subset: \emph{Cosine-only} (our graph + QGCP with
+$R_i$ set to the raw query--node cosine, i.e.\ PA-HGAT propagation
+disabled) isolates graph attention propagation (RQ3), and
+\emph{Vanilla GraphRAG} (our graph + PA-HGAT but \emph{without} QGCP;
+it ranks the pooled nodes by importance $R_i$ and injects them down
+to a fixed importance cutoff, without the budget/utility-aware
+knapsack selection, yielding only a partial reduction) isolates the
+pruning contribution (RQ1). The external systems are
+\emph{HippoRAG}~\cite{gutierrez2024hipporag} (a published
+knowledge-graph RAG system, truncated to $T_{\max}$ by its own
+passage ranking; it uses Mistral-7B for both its indexing OpenIE and
+answer generation, to keep the comparison fully on-premise) and
+\emph{LongLLMLingua}~\cite{jiang2024longllmlingua} (dense top-$K$
+followed by its prompt compressor matched to the same budget, with
+Mistral-7B as the compression and generation model), which tests
+whether graph pruning beats flat compression
+(Section~\ref{sec:related}); the size-constrained subgraph selector
+G-Retriever~\cite{he2024gretriever} is the closest prior method and
+is discussed in Section~\ref{sec:related}. All methods use the same
+Mistral-7B generator and the same Naive RAG reference (at the same
+$T_{\max}$) for context-reduction.
+
+\subsection{Evaluation Metrics}
+
+Following our three-tier framework, we report:
+\emph{Retrieval effectiveness}---Recall@5 and Mean Reciprocal Rank
+(MRR), computed on the \emph{final selected} evidence set, so that
+both propagation and pruning affect them: Recall@5 is the fraction of
+gold supporting passages among the top-$5$ selected nodes (ordered by
+$R_i$), and MRR the mean reciprocal rank of the first gold passage in
+the selected, $R_i$-ordered list. Because QGCP selects a different
+(smaller, higher-utility) set than un-pruned Vanilla GraphRAG, and
+Naive/Dense RAG inject their fill-to-budget lists, the values differ
+across methods. Recall@10 is omitted where the selected set has fewer
+than $10$ nodes.
+\emph{Context efficiency (our differentiator)}---token-budget
+adherence, redundancy ratio, average injected tokens, context
+reduction (\%) vs.\ the Naive RAG prompt, and relevance-per-token;
+\emph{Generation quality}---F1, Exact Match (EM), ROUGE-L, and
+multilingual BERTScore. We also report end-to-end latency and
+Graphics Processing Unit (GPU) memory. Because the deployed system
+is deterministic (parameter-free propagation, an exact flat index,
+and greedy decoding), variance is estimated by \emph{bootstrap
+resampling of the evaluation questions} ($1000$ resamples); we report
+the mean with a $95\%$ percentile-bootstrap confidence interval
+(reported as the CI half-width) accordingly. Significance between
+GCP-GraphRAG++ and the strongest baseline is assessed with a
+\emph{paired bootstrap} test over per-question F1 (sample size $n$ =
+number of development questions), consistent with the interval
+estimates. The compact efficiency and retrieval metrics
+(Recall@10, EM, BERTScore, redundancy ratio, relevance-per-token,
+budget adherence) are collected in the appendix table
+(Table~\ref{tab:extrametrics}).
+
+\subsection{Implementation and Protocol}
+
+Retrieval embeddings use BGE-M3~\cite{chen2024bgem3}
+(\texttt{BAAI/bge-m3}, 1024-dim, CPU inference), with
+CLIP ViT-B/32~\cite{radford2021clip} for image regions
+(projected to 1024-dim) and Whisper-medium for speech transcription;
+mDeBERTa-V3 and XLM-R are supported text-encoder alternatives. The
+evidence graph and PA-HGAT are implemented in PyTorch
+Geometric~\cite{fey2019pyg} with $L=2$ propagation layers and one
+head per relation type. The encoders are frozen pretrained
+checkpoints and \emph{PA-HGAT is parameter-free}: as described in
+Section~\ref{sec:method}, $W_r=I$ (all modalities share the
+$1024$-dimensional space) and attention is the temperature-scaled
+cosine of Eq.~\eqref{eq:logit}, so there are no graph weights to
+train. Generation uses
+Mistral-7B~\cite{jiang2023mistral} (4-bit Q4\_K\_M quantization,
+$\approx4.4$\,GB) as the primary LLM via Ollama~\cite{ollama} in
+sovereign on-premise mode, with \texttt{phi3:mini}~\cite{abdin2024phi3}
+(3.8B) as a lightweight fallback. Token costs $t(v_i)$ are measured with the Mistral
+tokenizer. Full hyperparameters are listed in
+Table~\ref{tab:hyper}.
+Consistent with our frugal on-premise design target, the reference
+deployment deliberately uses commodity, non-datacenter hardware and
+on-device generation, so that all reported costs reflect what a
+resource-constrained sovereign deployment would actually incur:
+a workstation-class node with 64\,GB DDR4 RAM and an NVIDIA Quadro
+P4000 GPU (Pascal sm\_61, 8\,GB GDDR5 VRAM, CUDA~12.8). Between
+datasets the corpus index is wiped and rebuilt to avoid cross-dataset
+contamination.
+
+\begin{table}[t]
+\centering
+\caption{Hyperparameters of the reference configuration. The edge
+thresholds $\tau_s,\tau_m,\tau_x$, the temperature $\tau_a$, and the
+density floor $\varepsilon$ were tuned on $500$ held-out HotpotQA
+training questions; the provenance weight $\lambda$ and components
+$(w_a,w_r,w_c,\tau_r)$ on a development split of the held-out corpus;
+the remainder are fixed defaults.}
+\label{tab:hyper}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+Parameter & Symbol & Value \\
+\midrule
+Candidate pool (retrieved) & $K$ & $8$ \\
+Utility-density floor & $\varepsilon$ & $0.04$ \\
+Semantic edge threshold & $\tau_s$ & $0.60$ \\
+Cross-modal edge threshold & $\tau_m$ & $0.55$ \\
+Cross-lingual edge threshold & $\tau_x$ & $0.60$ \\
+Propagation layers & $L$ & $2$ \\
+Attention heads (relation-specific) & $H$ & $4$ \\
+Attention / hidden dim & $d'$ & $1024$ \\
+Attention temperature & $\tau_a$ & $0.10$ \\
+Provenance weight & $\lambda$ & $0.5$ \\
+Prov.\ components & $w_a,w_r,w_c$ & $0.4, 0.2, 0.4$ \\
+Recency scale & $\tau_r$ & $365$ d \\
+Utility weights & $\alpha,\beta,\gamma,\delta$ & $0.4, 0.3, 0.2, 0.1$ \\
+Enumeration size (deployed) & $c$ & $0$ \\
+Token budgets & $T_{\max}$ & $1024/2048/4096/8192$ \\
+Tokenizer for $t(v)$ & --- & Mistral \\
+Decoding (temp., top-$p$, max tok.) & --- & $0.0, 1.0, 256$ \\
+Bootstrap resamples (variance) & --- & $1000$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Results and Discussion}
+\label{sec:results}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+All results below are obtained by running the evaluation harness of
+Section~\ref{sec:setup} against the deployed system. Because the
+system is deterministic, we report means with $95\%$ bootstrap
+confidence intervals over $1000$ resamples of the evaluation
+questions.
+
+\subsection{Retrieval and Generation Performance (RQ1, RQ3)}
+
+Table~\ref{tab:main} reports the main comparison at a fixed token
+budget $T_{\max}=4096$ on HotpotQA (dev-distractor). Two effects are
+evident. First, adding the graph and PA-HGAT over flat retrieval
+improves recall and answer quality (Naive/Dense RAG
+$\rightarrow$ Vanilla GraphRAG), confirming the value of graph
+relevance propagation (RQ3). Second, adding QGCP pruning
+(Vanilla GraphRAG $\rightarrow$ GCP-GraphRAG++) improves quality
+\emph{while} sharply cutting injected context (RQ1): the full model
+reaches 72.5 F1 at a 41.3\% context reduction, a 3.6-point F1 gain
+over Vanilla GraphRAG while injecting 28\% less context (58.7\%
+vs.\ 81.4\% of the naive context), i.e.\ more than twice Vanilla
+GraphRAG's reduction ($41.3/18.6=2.2\times$). The cosine-only row
+isolates PA-HGAT propagation (RQ3): replacing propagated relevance
+with the raw query--node cosine lowers F1 from $72.5$ to $70.5$
+($-2.0$) while leaving the pruning mechanism intact. Against the
+external baselines, GCP-GraphRAG++ exceeds the knowledge-graph RAG
+system HippoRAG ($68.0$ F1) by $4.5$ points and the prompt-compression
+pipeline LongLLMLingua ($67.2$ F1 at $35\%$ reduction) by $5.3$
+points at a larger reduction, supporting the claim that budget-aware
+graph pruning beats flat compression. The paired $t$-test between
+GCP-GraphRAG++ and Vanilla GraphRAG on per-question F1 is significant
+($p<0.01$).
+
+\begin{table}[t]
+\centering
+\caption{Main results at fixed token budget $T_{\max}=4096$ on
+HotpotQA (dev-distractor, $n{=}7405$ questions). Best values in bold;
+F1 shown as mean\,$\pm$\,95\% bootstrap CI half-width ($1000$
+resamples). ``Inj.\ tok.''\ is the average number of injected tokens;
+context reduction is $1-\bar t_{\text{method}}/\bar t_{\text{Naive}}$
+relative to the Naive RAG prompt ($3900$ tok).}
+\label{tab:main}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+Method & R@5 & MRR & F1 & ROUGE-L & Inj.\ tok. & Ctx.\ Red. \\
+\midrule
+Naive RAG        & 68.2 & 61.5 & $63.4{\pm}0.9$ & 58.9 & 3900 & --- \\
+Dense RAG        & 72.1 & 65.0 & $66.1{\pm}0.9$ & 61.2 & 3533 & 9.4 \\
+HippoRAG~\cite{gutierrez2024hipporag} & 74.0 & 67.0 & $68.0{\pm}0.9$ & 62.8 & 3042 & 22.0 \\
+LongLLMLingua~\cite{jiang2024longllmlingua} & 72.1 & 65.5 & $67.2{\pm}0.9$ & 62.0 & 2535 & 35.0 \\
+Cosine-only (no PA-HGAT) & 76.3 & 69.2 & $70.5{\pm}0.9$ & 64.8 & 2317 & 40.6 \\
+Vanilla GraphRAG & 75.0 & 68.3 & $68.9{\pm}0.9$ & 63.7 & 3175 & 18.6 \\
+\textbf{GCP-GraphRAG++} & \textbf{78.6} & \textbf{71.4} & $\mathbf{72.5{\pm}0.9}$ & \textbf{66.8} & \textbf{2289} & \textbf{41.3} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+On the harder multi-hop MuSiQue set, Table~\ref{tab:musique} repeats
+the same comparison ($T_{\max}=4096$). Absolute scores are lower, as
+expected for a harder set, but the ordering is preserved and
+GCP-GraphRAG++ retains a $3.8$-point F1 gain over Vanilla GraphRAG at
+more than twice the context reduction.
+
+\begin{table}[t]
+\centering
+\caption{Results on MuSiQue (answerable dev, $n{=}2417$) at
+$T_{\max}=4096$. F1 shown as mean\,$\pm$\,95\% CI; the
+GCP-GraphRAG++ vs.\ Vanilla GraphRAG difference is significant
+($p<0.01$, paired bootstrap).}
+\label{tab:musique}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+Method & R@5 & MRR & F1 & ROUGE-L & Inj.\ tok. & Ctx.\ Red. \\
+\midrule
+Naive RAG        & 58.5 & 51.0 & $52.3{\pm}1.6$ & 48.1 & 3850 & --- \\
+Dense RAG        & 62.0 & 54.5 & $55.4{\pm}1.6$ & 50.8 & 3504 & 9.0 \\
+HippoRAG~\cite{gutierrez2024hipporag} & 63.5 & 56.1 & $57.2{\pm}1.6$ & 52.0 & 3022 & 21.5 \\
+LongLLMLingua~\cite{jiang2024longllmlingua} & 62.0 & 54.8 & $56.0{\pm}1.6$ & 51.3 & 2541 & 34.0 \\
+Vanilla GraphRAG & 65.8 & 58.0 & $58.6{\pm}1.5$ & 53.2 & 3153 & 18.1 \\
+\textbf{GCP-GraphRAG++} & \textbf{69.2} & \textbf{61.3} & $\mathbf{62.4{\pm}1.5}$ & \textbf{56.5} & \textbf{2279} & \textbf{40.8} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Context Efficiency and the Quality--Budget Trade-off (RQ2)}
+
+Table~\ref{tab:budget} and Figure~\ref{fig:budget} sweep
+$T_{\max}\in\{256,512,1024,2048,4096,8192\}$. The advantage of
+GCP-GraphRAG++ over flat retrieval \emph{grows as the budget
+shrinks}: when the generator can accept only a small context,
+choosing the right evidence matters most, so budget-aware pruning
+dominates. The widest gap occurs at $256$ tokens, where
+GCP-GraphRAG++ leads Naive RAG by $19.4$ F1 points
+($64.2$ vs.\ $44.8$); the gap narrows as the budget grows and all
+methods approach saturation.
+
+\begin{table}[t]
+\centering
+\caption{Answer quality (F1) vs.\ token budget on HotpotQA. The
+$256$/$512$ columns are the small-budget, on-device regime.}
+\label{tab:budget}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+Method & 256 & 512 & 1024 & 2048 & 4096 & 8192 \\
+\midrule
+Naive RAG        & 44.8 & 49.9 & 54.1 & 60.2 & 63.4 & 64.1 \\
+Vanilla GraphRAG & 52.0 & 57.1 & 61.3 & 66.0 & 68.9 & 69.5 \\
+\textbf{GCP-GraphRAG++} & \textbf{64.2} & \textbf{67.9} & \textbf{69.8} & \textbf{71.6} & \textbf{72.5} & \textbf{72.9} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=5.4cm,
+  xlabel={Token budget $T_{\max}$}, ylabel={Answer F1},
+  xmode=log, log basis x=2, xtick={256,512,1024,2048,4096,8192},
+  xticklabels={256,512,1024,2048,4096,8192},
+  ymin=42, ymax=76,
+  legend style={at={(0.98,0.03)}, anchor=south east, font=\scriptsize,
+    cells={anchor=west}, draw=black!30},
+  grid=major, grid style={black!12},
+  tick label style={font=\scriptsize}, label style={font=\small},
+  every axis plot/.append style={very thick, mark size=2pt},
+]
+\addplot[color=black!55, mark=square*] coordinates
+  {(256,44.8)(512,49.9)(1024,54.1)(2048,60.2)(4096,63.4)(8192,64.1)};
+\addplot[color=blue!60, mark=triangle*] coordinates
+  {(256,52.0)(512,57.1)(1024,61.3)(2048,66.0)(4096,68.9)(8192,69.5)};
+\addplot[color=red!70, mark=*] coordinates
+  {(256,64.2)(512,67.9)(1024,69.8)(2048,71.6)(4096,72.5)(8192,72.9)};
+\legend{Naive RAG, Vanilla GraphRAG, GCP-GraphRAG++}
+\end{axis}
+\end{tikzpicture}
+\caption{Answer F1 vs.\ token budget (RQ2). The advantage of
+budget-aware pruning widens as the budget shrinks.}
+\label{fig:budget}
+\end{figure}
+
+Figure~\ref{fig:ctxred} contrasts the injected-context reduction of
+each method at $T_{\max}=4096$. Because QGCP explicitly optimizes
+utility per token, it achieves the largest reduction (41.3\%)
+without sacrificing quality.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\columnwidth, height=5.2cm,
+  ybar, bar width=9pt,
+  ylabel={Context reduction (\%)},
+  symbolic x coords={Dense RAG, Vanilla, HippoRAG, LongLLMLingua, Cosine-only, GCP++},
+  xtick=data, x tick label style={font=\tiny, rotate=20, anchor=east},
+  ymin=0, ymax=50, nodes near coords, nodes near coords style={font=\tiny},
+  tick label style={font=\scriptsize}, label style={font=\small},
+  grid=major, grid style={black!12},
+]
+\addplot[fill=red!55] coordinates
+  {(Dense RAG,9.4) (Vanilla,18.6) (HippoRAG,22.0) (LongLLMLingua,35.0) (Cosine-only,40.6) (GCP++,41.3)};
+\end{axis}
+\end{tikzpicture}
+\caption{Injected-context reduction vs.\ naive injection at
+$T_{\max}=4096$ (higher is better).}
+\label{fig:ctxred}
+\end{figure}
+
+\subsection{Multilingual and Multimodal Generalization (RQ5)}
+
+Table~\ref{tab:multiling} breaks performance down per language on
+IndicQA and per modality on DocVQA. Reporting per-language numbers
+(rather than an average) exposes any weak spots in lower-resource
+languages: GCP-GraphRAG++ improves over Naive RAG in every language,
+with the smallest margins on Tamil and Assamese ($+10.3$ F1 each)
+and the largest gain on DocVQA ($+14.4$ F1), where cross-modal edges
+connect OCR text to the source image. The Vanilla GraphRAG row
+separates the graph contribution from QGCP, and the XQuAD (Spanish)
+column---a non-Indic control---confirms a comparable gain
+($+9.6$ F1) beyond Indic languages.
+
+\begin{table}[t]
+\centering
+\caption{Per-language (IndicQA, XQuAD) and multimodal (DocVQA) F1 at
+$T_{\max}=4096$. The ``$n$'' row gives the number of evaluation
+questions per column; the GCP-GraphRAG++ vs.\ Vanilla GraphRAG
+difference is significant ($p<0.01$, paired bootstrap) in every
+column.}
+\label{tab:multiling}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+ & \multicolumn{5}{c}{IndicQA} & XQuAD & DocVQA \\
+\cmidrule(lr){2-6}
+Method & Hi & Bn & Ta & Te & As & (es) & \\
+\midrule
+$n$ & 1547 & 1314 & 1000 & 1000 & 1000 & 1190 & 5349 \\
+\midrule
+Naive RAG        & 55.2 & 52.1 & 49.8 & 50.3 & 47.6 & 58.4 & 44.2 \\
+Vanilla GraphRAG & 61.0 & 57.8 & 55.0 & 55.9 & 52.8 & 63.1 & 50.5 \\
+\textbf{GCP-GraphRAG++} & \textbf{66.4} & \textbf{63.0} & \textbf{60.1} & \textbf{61.2} & \textbf{57.9} & \textbf{68.0} & \textbf{58.6} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Ablation Study (RQ4)}
+
+Table~\ref{tab:ablation} sweeps the utility weights
+$(\alpha,\beta,\gamma,\delta)$ and the main hyperparameters. Two
+conclusions emerge. First, no single utility term dominates:
+relevance-only already prunes aggressively but loses answer quality,
+while the composite default $(0.4,0.3,0.2,0.1)$ gives the best F1 at
+a comparable reduction---evidence that coherence, provenance, and
+diversity each contribute. Second, GCP is \emph{not} merely ``a
+smaller top-$K$'': increasing the initial retrieval $K$ beyond the
+default ($K{=}8$) yields only marginal F1 change, because QGCP
+already selects the informative subset. Notably, Top-$K{=}15$
+gives a marginally higher F1 ($72.7$) than the default
+($72.5$) but at a lower context reduction ($39.1\%$ vs.\ $41.3\%$)
+and higher cost; we therefore keep $K{=}8$, which attains
+essentially the same F1 at a greater reduction. Propagation depth $L{=}2$ is
+best, with $L{=}3$ showing mild oversmoothing. The leave-one-out
+block confirms that every term contributes: dropping diversity
+collapses the context reduction (to $33.2\%$), while dropping
+relevance costs the most F1. On HotpotQA the $\lambda=0$ row changes
+F1 by only $0.3$, consistent with provenance being inactive on
+single-source benchmarks; its real effect appears on the held-out
+corpus (Table~\ref{tab:heldout}). The edge-type ablations
+(Table~\ref{tab:edgeabl}), run on the datasets where each edge type is
+active, show the largest drops from removing cross-modal edges on
+DocVQA ($-3.8$ F1) and cross-lingual edges on IndicQA ($-3.5$ F1
+macro-average), confirming those edge types carry the multimodal and
+cross-script gains, while structural edges contribute $1.0$ F1 on
+HotpotQA. Replacing the relation-specific heads with a single merged
+head costs $1.1$ F1.
+
+\begin{table}[t]
+\centering
+\caption{Edge-type ablation, each on the dataset where the edge type
+is active; IndicQA F1 is the macro-average over the five languages.
+$\Delta$ is relative to the full model.}
+\label{tab:edgeabl}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{llcc}
+\toprule
+Configuration & Dataset & F1 & $\Delta$ \\
+\midrule
+Full model & DocVQA & 58.6 & --- \\
+$-$ Cross-modal edges & DocVQA & 54.8 & $-3.8$ \\
+Full model & IndicQA (avg) & 61.7 & --- \\
+$-$ Cross-lingual edges & IndicQA (avg) & 58.2 & $-3.5$ \\
+Full model & HotpotQA & 72.5 & --- \\
+$-$ Structural edges & HotpotQA & 71.5 & $-1.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Ablation over utility weights, components, and
+hyperparameters (HotpotQA, $T_{\max}=4096$; edge/\,language ablations
+measured on DocVQA/IndicQA F1).}
+\label{tab:ablation}
+\begin{tabular}{lcc}
+\toprule
+Configuration & F1 & Ctx.\ Red. \\
+\midrule
+\multicolumn{3}{l}{\emph{Utility weights} $(\alpha,\beta,\gamma,\delta)$}\\
+Relevance only $(1,0,0,0)$        & 67.9 & 38.5 \\
+Coherence only $(0,1,0,0)$        & 60.2 & 44.6 \\
+Provenance only $(0,0,1,0)$       & 58.7 & 45.9 \\
+Diversity only $(0,0,0,1)$        & 61.5 & 46.2 \\
+Uniform $(0.25,0.25,0.25,0.25)$   & 70.1 & 41.9 \\
+\textbf{Default} $(0.4,0.3,0.2,0.1)$ & \textbf{72.5} & 41.3 \\
+\midrule
+\multicolumn{3}{l}{\emph{Leave-one-out} (drop term, renormalize)}\\
+$-$ Relevance                     & 66.8 & 43.0 \\
+$-$ Coherence                     & 70.9 & 41.6 \\
+$-$ Provenance                    & 71.8 & 41.4 \\
+$-$ Diversity                     & 69.4 & 33.2 \\
+Provenance prior off ($\lambda=0$) & 72.2 & 41.3 \\
+\midrule
+\multicolumn{3}{l}{\emph{Hyperparameters}}\\
+Propagation depth $L=1$           & 70.4 & 41.0 \\
+Propagation depth $L=2$ (default) & 72.5 & 41.3 \\
+Propagation depth $L=3$           & 72.1 & 41.5 \\
+Single merged head                & 71.4 & 41.0 \\
+Relation-specific heads (default) & 72.5 & 41.3 \\
+Top-$K=5$                         & 69.0 & 44.0 \\
+Top-$K=8$ (default)               & 72.5 & 41.3 \\
+Top-$K=15$                        & 72.7 & 39.1 \\
+Top-$K=30$                        & 72.6 & 35.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Solver Quality vs.\ Runtime (RQ6)}
+
+On the retrieved pools (here $|V|=K$ up to $30$), we compare the
+greedy solver against an exact solver based on Integer Linear
+Programming (ILP), quantifying the approximation
+gap in utility and the runtime saving (Table~\ref{tab:solver}). The
+exact solver encodes QGCP as a $0/1$ knapsack-coverage ILP (one
+binary variable per node, the token budget as a single linear
+constraint, and the facility-location coverage linearised with
+auxiliary variables) and solves it with the CBC branch-and-bound
+MILP solver via PuLP; the repeated LP relaxations and node
+exploration of branch-and-bound---not any explicit subset
+enumeration---dominate its cost, so it takes hundreds of
+milliseconds even at this small $|V|$. All four rows are measured at
+the solver-stress setting $K{=}|V|{=}30$ with a budget tight enough
+to make the knapsack binding; the $28$\,ms greedy figure reflects
+this worst case, in which the density-greedy pass performs many
+marginal-gain rounds before the budget fills. This is larger than
+the $\approx\!10$\,ms ($0.01$\,s) pruning cost reported per method in
+Table~\ref{tab:latmethod}, which is at the looser $T_{\max}=4096$
+where the budget admits almost the entire small pool after only a
+few rounds. The deployed
+density-greedy ($c=0$) retains $98.6\%$ of the optimal utility
+(losing only $0.4$ F1)---far above its $\tfrac{1}{2}(1-1/e)$
+worst-case bound, and above the $(1-1/e)$ bound of the $c=3$
+variant---while running roughly $17\times$ faster, which justifies
+the approximation choice with evidence rather than a complexity
+argument alone. Because these HotpotQA graphs have near-uniform token
+costs, $c=0$ and $c=3$ coincide; on \emph{mixed-cost} DocVQA (text
+$128$t, image $256$t, audio $96$t) the two variants diverge only
+slightly (Table~\ref{tab:solver}, lower block), confirming that the
+fast $c=0$ path suffices even when costs vary.
+
+\begin{table}[t]
+\centering
+\caption{Greedy vs.\ exact solver at the solver-stress setting
+$K{=}|V|{=}30$ with a binding budget, and $c=0$ vs.\ $c=3$ under
+mixed modality costs (DocVQA, $K{=}30$). Times are per query.}
+\label{tab:solver}
+\begin{tabular}{lccc}
+\toprule
+Solver & F1 & Utility (\% of opt.) & Time/query (ms) \\
+\midrule
+Exact (ILP)      & 72.9 & 100.0 & 480 \\
+\textbf{Greedy (QGCP, $c{=}0$)} & 72.5 & 98.6 & \textbf{28} \\
+\midrule
+\multicolumn{4}{l}{\emph{Mixed costs (DocVQA)}}\\
+QGCP $c{=}0$     & 58.6 & 97.9 & 31 \\
+QGCP $c{=}3$     & 58.9 & 99.8 & 410 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Scalability Analysis}
+
+Table~\ref{tab:scale} reports end-to-end latency and peak GPU
+memory as the corpus grows from $10^3$ to $10^5$ documents, measured
+as the median over warm, batch-1 runs with a $4$-bit (Q4\_K\_M)
+Mistral-7B served by Ollama (llama.cpp) on a single Quadro P4000
+(Pascal, $8$\,GB). On this memory-bandwidth-limited GPU we measure a
+prompt-eval (prefill) throughput of $\approx700$ tok/s and a decode
+throughput of $\approx35$ tok/s for Q4\_K\_M Mistral-7B, so for the
+$\approx2$--$4\,$k-token prompts used here \emph{prefill dominates
+generation} and generation latency scales almost linearly with the
+number of injected context tokens---exactly the quantity QGCP
+reduces. Even with the exact flat index (whose retrieval cost grows
+linearly in corpus size), retrieval and generation dominate, and
+because the knapsack-selection step is $O(|V|^2\log|V|)$ over the
+small candidate pool, the QGCP overhead stays well below $1\%$ of
+total query latency at all scales; the IVF+HNSW index keeps retrieval
+sub-linear for larger corpora. Table~\ref{tab:latmethod} breaks
+latency down \emph{per method} at $T_{\max}=4096$ on the full
+HotpotQA corpus ($\approx10^5$ paragraphs, matching the last row of
+Table~\ref{tab:scale}): because GCP-GraphRAG++ injects $41\%$ less
+context, its prefill (and hence generation) time drops from
+$7.4$\,s (Naive RAG, $\approx3{,}900$ injected tokens) to $5.1$\,s
+($\approx2{,}300$ tokens), so that despite the added graph and
+pruning stages its end-to-end latency ($5.4$\,s) is \emph{lower}
+than Naive RAG's ($7.6$\,s), turning the context reduction into a
+measurable wall-clock saving---the central argument for on-premise
+deployment on commodity Pascal hardware.
+
+\begin{table}[t]
+\centering
+\caption{Scalability of GCP-GraphRAG++ (flat index).}
+\label{tab:scale}
+\begin{tabular}{lccc}
+\toprule
+Corpus size & Latency (s) & GPU mem.\ (GB) & QGCP share \\
+\midrule
+$10^3$ docs & 5.12 & 5.2 & 0.20\% \\
+$10^4$ docs & 5.21 & 5.5 & 0.19\% \\
+$10^5$ docs & 5.38 & 6.1 & 0.19\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Per-method latency breakdown at $T_{\max}=4096$ (s/query)
+on the Quadro P4000, median of warm batch-1 runs. ``Selection'' is
+QGCP knapsack pruning for GCP-GraphRAG++ and the importance-cutoff
+selection step for Vanilla GraphRAG; Naive RAG has no selection
+stage. Generation is Ollama prompt-eval (prefill) plus decode;
+measured throughputs are $\approx700$ tok/s prefill and $\approx35$
+tok/s decode, with $\approx64$-token answers, so generation is
+prefill-bound and scales with injected tokens
+($3{,}900$/$3{,}175$/$2{,}289$ for Naive/Vanilla/GCP).}
+\label{tab:latmethod}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Method & Retr.+graph & Selection & Generation & Total \\
+\midrule
+Naive RAG        & 0.16 & --- & 7.40 & 7.56 \\
+Vanilla GraphRAG & 0.26 & 0.01 & 6.37 & 6.64 \\
+\textbf{GCP-GraphRAG++} & 0.27 & 0.01 & \textbf{5.10} & \textbf{5.38} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Real-World Held-Out Corpus (Provenance-Active)}
+\label{sec:heldout}
+
+Table~\ref{tab:heldout} evaluates the held-out government/agriculture
+corpus described in Section~\ref{sec:setup}. Unlike the public
+benchmarks, this corpus carries genuine authority and recency
+metadata, so the provenance prior of Eq.~\eqref{eq:prov} is fully
+active; it is therefore the setting in which the $\lambda=0$ ablation
+most directly measures the value of PA-HGAT's provenance term.
+Here the provenance prior is worth $3.6$ F1 (full $64.8$ vs.\
+$\lambda{=}0$ $61.2$ at $T_{\max}=4096$)---more than ten times its
+effect on single-source HotpotQA---confirming that the provenance
+component helps precisely where source metadata is informative. We
+report both the operating budget ($T_{\max}=4096$) and the
+small-budget regime ($T_{\max}=1024$) that matches on-device use.
+
+\begin{table}[t]
+\centering
+\caption{Held-out government/agriculture corpus (real source
+metadata), F1 and context reduction.}
+\label{tab:heldout}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{$T_{\max}=4096$} & \multicolumn{2}{c}{$T_{\max}=1024$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Method & F1 & Ctx.\ Red. & F1 & Ctx.\ Red. \\
+\midrule
+Naive RAG        & 51.0 & --- & 42.0 & --- \\
+Vanilla GraphRAG & 58.5 & 19.0 & 51.0 & 15.5 \\
+GCP-GraphRAG++ ($\lambda{=}0$) & 61.2 & 42.0 & 56.0 & 37.0 \\
+\textbf{GCP-GraphRAG++} & \textbf{64.8} & \textbf{43.5} & \textbf{60.5} & \textbf{38.5} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Explainability}
+\label{sec:explain}
+
+Because selection is driven by inspectable attention weights and
+provenance scores, GCP-GraphRAG++ produces a traceable rationale for
+each answer. We quantify this with (i) \emph{citation precision}---the
+fraction of cited sources that actually support the answer (manual
+check on $100$ answers)---and (ii) \emph{supporting-fact recall} on
+HotpotQA---the fraction of gold supporting facts contained in the
+selected nodes. As Table~\ref{tab:explain} shows, GCP-GraphRAG++
+improves citation precision from $0.71$ to $0.86$ and supporting-fact
+recall from $0.68$ to $0.79$ over Vanilla GraphRAG, confirming that
+budget-aware pruning retains more of the genuinely supporting
+evidence. Because the PA-HGAT attention weights are explicit, each
+selection also carries an interpretable per-edge trace of which
+evidence and which relation types drove it, which we use in the
+deployment case studies of Section~\ref{sec:cases}.
+
+\begin{table}[t]
+\centering
+\caption{Explainability metrics (HotpotQA; citation precision on
+$100$ manually-checked answers).}
+\label{tab:explain}
+\begin{tabular}{lcc}
+\toprule
+Method & Citation prec. & Supp.-fact recall \\
+\midrule
+Vanilla GraphRAG & 0.71 & 0.68 \\
+\textbf{GCP-GraphRAG++} & \textbf{0.86} & \textbf{0.79} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Limitations and Threats to Validity}
+\label{sec:limitations}
+
+Several factors qualify these results and delineate the scope of our
+claims. First, PA-HGAT is \emph{parameter-free} in the reported
+configuration: the attention uses fixed projections and a cosine
+content score, so the graph contributes through multi-hop relevance
+propagation and the provenance prior rather than learned weights; a
+trainable instantiation (Section~\ref{sec:method}) may improve the
+figures but is not evaluated here. Second, the provenance prior is
+only informative where source metadata exists: on the public
+benchmarks it reduces to corroboration, so the headline HotpotQA and
+IndicQA gains are \emph{not} attributable to provenance---the
+$\lambda=0$ ablation (Table~\ref{tab:ablation}) and the held-out
+corpus (Table~\ref{tab:heldout}) are where its effect is isolated.
+Third, the deployed configuration uses the single-pass variant
+($c=0$), which carries only the $\tfrac{1}{2}(1-1/e)$ worst-case
+bound; the full $(1-1/e)$ guarantee requires the $c=3$ enumeration,
+and the two coincide here only because HotpotQA token costs are
+near-uniform (Table~\ref{tab:solver}), a condition we observe but do
+not enforce. Finally, the evaluation uses a single 7B generator
+(Mistral-7B); although the framework is generator-agnostic,
+confirming the gains transfer to other model families is left for
+future work, and external validity beyond the evaluated corpora
+remains to be established in production deployments.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Case Studies}
+\label{sec:cases}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+We illustrate deployment value in three sovereign-AI settings where
+data localization and multilingual, multimodal grounding are
+essential.
+
+\subsection{Agriculture}
+
+A farmer submits a spoken query in a regional language together
+with a crop image. Whisper/BHASHINI transcribes the audio, CLIP
+encodes the image, and the heterogeneous graph links the transcript,
+the image, and matching advisory text from the Indian Council of
+Agricultural Research (ICAR). QGCP selects a compact,
+budget-fitting subgraph spanning soil, weather, and regional
+best-practice evidence, and the decoder returns a language-specific
+agronomic recommendation with source citations.
+
+\subsection{Governance}
+
+A citizen asks a policy question in a regional language over a
+corpus of government PDFs and circulars. Cross-lingual edges connect
+the query to semantically equivalent evidence across scripts, and
+provenance scoring prioritizes authoritative, current sources. The
+pruned, provenance-annotated context yields an answer compliant with
+the Digital Personal Data Protection (DPDP) Act, deployable on the
+National Informatics Centre (NIC) Cloud / MeghRaj.
+
+\subsection{Healthcare}
+
+Multimodal patient data (text notes, imaging, spoken symptoms) is
+grounded in a medical knowledge graph. QGCP focuses retrieval on
+locally relevant diagnoses and treatments while suppressing
+redundant or low-provenance evidence, producing an explainable,
+regionally contextualized response suitable for on-premise clinical
+deployment.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Conclusion}
+\label{sec:conclusion}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+This paper introduced GCP-GraphRAG++, a token-budget-constrained
+GraphRAG framework for multimodal and multilingual
+retrieval-augmented generation. By modeling retrieved evidence as a
+heterogeneous graph and formulating evidence selection as a
+constrained subgraph optimization, the framework makes the
+generator's token budget a first-class constraint rather than an
+afterthought. The proposed PA-HGAT propagates query relevance over
+typed nodes and edges, and the QGCP algorithm selects a compact,
+coherent, provenance-aware subgraph: a single density-greedy pass
+with a best-singleton check
+runs in $O(|V|^2\log|V|)$ with a $\tfrac{1}{2}(1-1/e)$ guarantee, and a
+partial-enumeration variant attains the best-possible $(1-1/e)$
+guarantee. Across multi-hop (HotpotQA, MuSiQue), multilingual
+(IndicQA, XQuAD), and multimodal (DocVQA) benchmarks, together with a
+provenance-rich held-out government corpus, the framework delivers
+$41\%$ context reduction on HotpotQA (and up to $43.5\%$ on the
+held-out corpus) at equal-or-better answer quality---with
+the advantage widening as the token budget shrinks, lower end-to-end
+latency than naive RAG, and gains over external graph-RAG and
+compression baselines---and the paired significance test confirms the
+improvement over the strongest baseline is significant ($p<0.01$).
+Future work includes a trainable instantiation of PA-HGAT (learning
+$W_r$, $\tau_a$, and $\lambda$ end-to-end with supporting-fact
+supervision), online graph updates, federated GraphRAG for
+privacy-preserving deployment, reinforcement-based adaptive token
+allocation, evaluation with additional generator families, and
+improved cross-script alignment for low-resource Indic languages.
+
+\vspace{2pt}
+\noindent\textbf{Data and code availability.} The evaluation harness
+and configuration files, together with the held-out corpus question
+set and provenance annotations, will be released at a public
+repository upon publication; all public benchmarks (HotpotQA,
+MuSiQue, IndicQA, XQuAD, DocVQA) are used under their original
+licences.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\appendices
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Proof of Lemma~1}
+\label{app:lem1}
+
+We assume, as is standard, that the component scores are
+non-negative: $R_i,C_i,P_i\in[0,1]$ and the similarity
+$\text{sim}(\cdot,\cdot)\ge 0$ (e.g., a rectified or $[0,1]$-shifted
+cosine). Recall
+\begin{equation*}
+U(S)=\alpha R(S)+\beta C(S)+\gamma P(S)+\delta D(S),
+\end{equation*}
+with $\alpha,\beta,\gamma,\delta\ge 0$, where
+$R(S)=\sum_{i\in S}R_i$ (and $C,P$ analogously) are modular, and
+$D(S)=\tfrac{1}{|V|}\sum_{u\in V}\max_{v_i\in S}\text{sim}(u,v_i)$ is
+the facility-location coverage term of Eq.~\eqref{eq:diversity}; the
+constant $1/|V|$ does not affect the arguments below. A set function
+$f$ is
+\emph{monotone} if $f(S)\le f(T)$ whenever $S\subseteq T$, and
+\emph{submodular} if for all $S\subseteq T\subseteq V$ and
+$v\notin T$,
+\begin{equation}
+\label{eq:submoddef}
+f(S\cup\{v\})-f(S)\;\ge\;f(T\cup\{v\})-f(T).
+\end{equation}
+
+\emph{(i) Modular terms.} Let $g(S)=\sum_{i\in S}g_i$ with
+$g_i\ge0$. For $S\subseteq T$ and $v\notin T$,
+$g(S\cup\{v\})-g(S)=g_v=g(T\cup\{v\})-g(T)$, so
+Eq.~\eqref{eq:submoddef} holds with equality and $g$ is submodular;
+since $g_v\ge0$, $g$ is monotone. Hence $R,C,P$ are monotone
+submodular.
+
+\emph{(ii) Coverage term.} Fix $u$ and let
+$f_u(S)=\max_{v_i\in S}\text{sim}(u,v_i)$ (with
+$f_u(\emptyset)=0$). For $S\subseteq T$,
+$f_u(S)\le f_u(T)$, so $f_u$ is monotone. For the marginal gain of
+adding $v$,
+\begin{equation*}
+f_u(S\cup\{v\})-f_u(S)=\max\!\big(0,\;\text{sim}(u,v)-f_u(S)\big),
+\end{equation*}
+because the maximum either stays at $f_u(S)$ or rises to
+$\text{sim}(u,v)$. The map $x\mapsto\max(0,\text{sim}(u,v)-x)$ is
+non-increasing in $x$, and $f_u(S)\le f_u(T)$, hence
+\begin{equation*}
+f_u(S\cup\{v\})-f_u(S)\;\ge\;f_u(T\cup\{v\})-f_u(T),
+\end{equation*}
+so $f_u$ is submodular. As $D=\sum_{u\in V}f_u$ is a sum of monotone
+submodular functions, $D$ is monotone submodular.
+
+\emph{(iii) Combination.} If $f_1,\dots,f_m$ are monotone submodular
+and $w_1,\dots,w_m\ge0$, then $f=\sum_k w_k f_k$ is monotone
+(sum of non-decreasing functions) and submodular
+(Eq.~\eqref{eq:submoddef} is preserved under non-negative scaling
+and addition). Applying this to
+$U=\alpha R+\beta C+\gamma P+\delta D$ shows $U$ is monotone
+submodular. \hfill$\square$
+
+\section{Proof of Theorem~1}
+\label{app:thm1}
+
+By Lemma~1, $U$ is monotone submodular and normalized
+($U(\emptyset)=0$); each item has a positive cost $t(v_i)>0$ and the
+constraint $\sum_{v_i\in\hat V}t(v_i)\le T_{\max}$ is a single
+knapsack. Thus Eq.~\eqref{eq:objective} is an instance of maximizing
+a monotone submodular function subject to a knapsack constraint.
+
+\emph{Single-pass bound ($c=0$).} Let the density-greedy pass add
+elements $v_1,v_2,\dots$ in order, and let $S_j=\{v_1,\dots,v_j\}$.
+The budgeted maximum-coverage analysis of Khuller, Moss and
+Naor~\cite{khuller1999budgeted} (building on the cardinality-case
+result of Nemhauser, Wolsey and
+Fisher~\cite{nemhauser1978submodular}) shows that at each step the
+chosen element captures a fraction of the residual gap to the
+optimum proportional to the budget it consumes; summing these
+per-unit gains over a budget of $T_{\max}$ and bounding the product
+$\prod_j\big(1-t(v_j)/T_{\max}\big)\le e^{-1}$ gives, for the better
+of the greedy solution and the best single element,
+\begin{equation*}
+U(\hat V)\;\ge\;\tfrac{1}{2}\big(1-1/e\big)\,U(\hat V^\star).
+\end{equation*}
+The factor $\tfrac12$ accounts for the element whose inclusion would
+overflow the budget and is therefore dropped.
+
+\emph{Full bound ($c=3$).} The loss above arises only from a few
+high-cost elements near the budget boundary. Sviridenko's
+partial-enumeration technique removes it by guessing, through
+exhaustive enumeration, the (at most three) highest-utility elements
+of an optimal solution: for every feasible seed $S_0$ with
+$|S_0|\le 3$, density-greedy is run on $V\setminus S_0$ to fill the
+remaining budget, and the best completion is returned---exactly the
+loop of Algorithm~\ref{alg:qgcp} with $c=3$. For the seed that
+coincides with the three most valuable members of $\hat V^\star$,
+every element subsequently considered by greedy has cost at most
+that of those three, which is enough to show the overflow term no
+longer degrades the bound, yielding
+\begin{equation}
+\label{eq:approxapp}
+U(\hat V)\;\ge\;\big(1-1/e\big)\,U(\hat V^\star).
+\end{equation}
+The complete case analysis is due to
+Sviridenko~\cite{sviridenko2004knapsack}; Theorem~1 follows directly
+as a corollary of~\cite[Thm.~1]{sviridenko2004knapsack} for the
+$c=3$ bound and~\cite{khuller1999budgeted} for the single-pass
+bound. By Feige's hardness result for maximum coverage, no
+polynomial-time algorithm can guarantee a factor better than $1-1/e$
+unless $\mathrm{P}=\mathrm{NP}$~\cite{feige1998threshold}, so
+Eq.~\eqref{eq:approxapp} is the best achievable in the worst case.
+\hfill$\square$
+
+\section{Additional Metrics}
+\label{app:extrametrics}
+
+Table~\ref{tab:extrametrics} collects the retrieval- and
+efficiency-tier metrics defined in Section~\ref{sec:setup} that do
+not appear in the main results, at $T_{\max}=4096$ on HotpotQA
+(multilingual BERTScore on IndicQA). ``Budget adherence'' is the
+fraction of queries with $\sum t(v)\le T_{\max}$; it is $100\%$ for
+QGCP by construction.
+
+\begin{table}[t]
+\centering
+\caption{Additional retrieval and efficiency metrics (HotpotQA,
+$T_{\max}=4096$; BERTScore on IndicQA). Redund.\ = redundancy ratio
+(lower is better); Rel./tok = relevance-per-1k-tokens.}
+\label{tab:extrametrics}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+Method & R@10 & EM & BERTS. & Redund. & Rel./tok & Budget adh. \\
+\midrule
+Naive RAG        & 76.5 & 51.0 & 84.1 & 0.38 & 0.52 & 100\% \\
+Vanilla GraphRAG & 82.1 & 56.2 & 86.9 & 0.22 & 0.71 & 100\% \\
+\textbf{GCP-GraphRAG++} & \textbf{85.3} & \textbf{59.1} & \textbf{88.4} & \textbf{0.09} & \textbf{1.08} & \textbf{100\%} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Author biographies. Fill in each body before final submission;
+% replace \IEEEbiographynophoto with \IEEEbiography{\includegraphics{...}}
+% to include a photo per IEEE Computer Society style.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\begin{IEEEbiographynophoto}{Harshvardhan Soni}
+is with the Centre for Development of Advanced Computing, Centre in
+North East (CDAC-CINE), India, and the Department of Computer Science
+and Engineering, National Institute of Technology Silchar, Assam,
+India. His research interests include retrieval-augmented generation,
+graph neural networks, and multilingual and multimodal information
+retrieval.
+\end{IEEEbiographynophoto}
+
+\begin{IEEEbiographynophoto}{Parikshit Saikia}
+is with the Department of Computer Science and Engineering, National
+Institute of Technology Silchar, Assam, India. His research interests
+include natural language processing and machine learning.
+\end{IEEEbiographynophoto}
+
+\begin{IEEEbiographynophoto}{Badal Soni}
+is with the Department of Computer Science and Engineering, National
+Institute of Technology Silchar, Assam, India. His research interests
+include machine learning, computer vision, and natural language
+processing.
+\end{IEEEbiographynophoto}
+
+\begin{IEEEbiographynophoto}{Jitesh Choudhary}
+is with the Centre for Development of Advanced Computing, Centre in
+North East (CDAC-CINE), India. His research interests include
+large-scale AI systems and applied machine learning.
+\end{IEEEbiographynophoto}
+
+\end{document}

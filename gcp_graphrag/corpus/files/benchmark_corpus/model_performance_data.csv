@@ -1,0 +1,9 @@
+model_name,embedding_dim,languages,context_window,ram_gb,gpu_required,f1_score_en,f1_score_hi,retrieval_precision
+BAAI/bge-m3,1024,100+,8192,2.0,True,0.89,0.82,0.91
+google/muril-base-cased,768,17,512,0.9,True,0.75,0.88,0.83
+paraphrase-multilingual-mpnet-base-v2,768,50+,512,0.4,False,0.78,0.71,0.79
+microsoft/mdeberta-v3-base,768,96,512,0.9,True,0.82,0.74,0.85
+mistral,7B_params,multilingual,8192,5.0,True,0.87,0.79,N/A
+phi3:mini,3.8B_params,multilingual,3072,5.0,True,0.81,0.73,N/A
+tinyllama,1.1B_params,english_primary,1020,0.6,False,0.68,0.31,N/A
+llama3,8B_params,multilingual,8192,6.0,True,0.91,0.82,N/A

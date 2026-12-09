@@ -1,0 +1,137 @@
+[
+  {
+    "id": "q001",
+    "lang": "en",
+    "question": "What weight of drone requires Remote ID in India?",
+    "answer": "Drones weighing more than 250 grams require Remote ID.",
+    "source": "drone_regulations_india.txt",
+    "type": "factual",
+    "difficulty": "easy"
+  },
+  {
+    "id": "q002",
+    "lang": "en",
+    "question": "What is the penalty for flying a drone in a no-fly zone in India?",
+    "answer": "Immediate drone confiscation and legal action.",
+    "source": "drone_regulations_india.txt",
+    "type": "factual",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q003",
+    "lang": "en",
+    "question": "What is UAOP and who needs it?",
+    "answer": "UAOP (Unmanned Aircraft Operator Permit) is required for all commercial drone operations.",
+    "source": "drone_regulations_india.txt",
+    "type": "factual",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q004",
+    "lang": "en",
+    "question": "What is Graph Context Pruning in RAG systems?",
+    "answer": "GCP creates an evidence graph where nodes are document chunks and edges are semantic similarities, using GAT to assign importance scores and a greedy knapsack pruner to select top evidence within token budget.",
+    "source": "graph_neural_networks.txt",
+    "type": "conceptual",
+    "difficulty": "hard"
+  },
+  {
+    "id": "q005",
+    "lang": "en",
+    "question": "Where is CDAC CINE located?",
+    "answer": "IIT Guwahati Research Park, North Guwahati, Assam 781039.",
+    "source": "cdac_cine_profile.txt",
+    "type": "factual",
+    "difficulty": "easy"
+  },
+  {
+    "id": "q006",
+    "lang": "en",
+    "question": "What AI applications does CDAC CINE work on?",
+    "answer": "CDAC CINE works on Quantum Computing, AI/ML for Indian languages, biometrics, IoT and edge computing, and high performance computing.",
+    "source": "cdac_cine_profile.txt",
+    "type": "multi_fact",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q007",
+    "lang": "en",
+    "question": "How does AI help in sepsis detection in nursing?",
+    "answer": "AI can predict 70% of sepsis cases 12 hours earlier than clinical signs appear.",
+    "source": "medical_ai_nursing.txt",
+    "type": "factual",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q008",
+    "lang": "en",
+    "question": "What are the three main types of machine learning?",
+    "answer": "Supervised learning, unsupervised learning, and reinforcement learning.",
+    "source": "ai_ml_concepts.txt",
+    "type": "conceptual",
+    "difficulty": "easy"
+  },
+  {
+    "id": "q009",
+    "lang": "hi",
+    "question": "भारत में 250 ग्राम से अधिक वजन के ड्रोन के लिए क्या नियम है?",
+    "answer": "250 ग्राम से अधिक वजन के सभी ड्रोन में रिमोट आईडी होना अनिवार्य है और डिजिटल स्काई प्लेटफॉर्म पर पंजीकरण जरूरी है।",
+    "source": "drone_niyam_hindi.txt",
+    "type": "factual",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q010",
+    "lang": "hi",
+    "question": "CDAC क्या है और इसका मुख्य कार्य क्या है?",
+    "answer": "CDAC (सेंटर फॉर डेवलपमेंट ऑफ एडवांस्ड कंप्यूटिंग) भारत का प्रमुख AI अनुसंधान संस्थान है। PARAM सुपरकंप्यूटर श्रृंखला इसकी उपलब्धि है।",
+    "source": "ai_shiksha_hindi.txt",
+    "type": "factual",
+    "difficulty": "easy"
+  },
+  {
+    "id": "q011",
+    "lang": "en",
+    "question": "What is the difference between supervised and unsupervised learning?",
+    "answer": "Supervised learning trains on labeled data with input-output pairs, while unsupervised learning finds hidden patterns in unlabeled data.",
+    "source": "ai_ml_concepts.txt",
+    "type": "comparison",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q012",
+    "lang": "en",
+    "question": "Can agricultural drones fly without permission in India?",
+    "answer": "Yes, agricultural drones may operate in designated Green Zones without prior permission.",
+    "source": "drone_regulations_india.txt",
+    "type": "factual",
+    "difficulty": "easy"
+  },
+  {
+    "id": "q013",
+    "lang": "en",
+    "question": "What is the FRAMES benchmark in RAG evaluation?",
+    "answer": "FRAMES tests RAG systems across factuality, retrieval accuracy, and reasoning with multi-hop questions requiring integration of information from multiple sources.",
+    "source": "ai_ml_concepts.txt",
+    "type": "conceptual",
+    "difficulty": "hard"
+  },
+  {
+    "id": "q014",
+    "lang": "en",
+    "question": "What medication error reduction do dispensing robots achieve?",
+    "answer": "Medication dispensing robots reduce errors by 85%.",
+    "source": "medical_ai_nursing.txt",
+    "type": "numerical",
+    "difficulty": "medium"
+  },
+  {
+    "id": "q015",
+    "lang": "en",
+    "question": "What is the minimum age requirement for commercial drone pilots in India?",
+    "answer": "The minimum age for commercial drone pilots in India is 18 years.",
+    "source": "drone_regulations_india.txt",
+    "type": "factual",
+    "difficulty": "easy"
+  }
+]

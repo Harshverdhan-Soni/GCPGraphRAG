@@ -1,0 +1,42 @@
+[
+  {
+    "claim": "Drones below 250g require Remote ID in India",
+    "label": "REFUTED",
+    "evidence": "Only drones above 250g require Remote ID"
+  },
+  {
+    "claim": "UAOP is required for all commercial drone operations",
+    "label": "SUPPORTED",
+    "evidence": "UAOP (Unmanned Aircraft Operator Permit) is required for all commercial operations"
+  },
+  {
+    "claim": "Agricultural drones can fly in Green Zones without permission",
+    "label": "SUPPORTED",
+    "evidence": "Agricultural drones may operate in designated Green Zones without prior permission"
+  },
+  {
+    "claim": "CDAC CINE is located in Mumbai",
+    "label": "REFUTED",
+    "evidence": "CDAC CINE is at IIT Guwahati Research Park, North Guwahati, Assam"
+  },
+  {
+    "claim": "The minimum age for commercial drone pilots is 21 years",
+    "label": "REFUTED",
+    "evidence": "Minimum age is 18 years for commercial drone pilots"
+  },
+  {
+    "claim": "AI can predict sepsis 12 hours before clinical signs",
+    "label": "SUPPORTED",
+    "evidence": "AI can predict 70% of sepsis cases 12 hours earlier than clinical signs appear"
+  },
+  {
+    "claim": "GAT stands for Graph Attention Network",
+    "label": "SUPPORTED",
+    "evidence": "GAT uses attention mechanisms to weight the importance of neighboring nodes"
+  },
+  {
+    "claim": "BGE-M3 produces 512-dimensional embeddings",
+    "label": "REFUTED",
+    "evidence": "BGE-M3 produces 1024-dimensional embeddings"
+  }
+]
