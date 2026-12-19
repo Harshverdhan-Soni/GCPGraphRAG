@@ -22,7 +22,8 @@ $env:TOKENIZERS_PARALLELISM                 = "false"
 Write-Host "  [1/3] Verifying server + FAISS..." -ForegroundColor Yellow
 try {
     $health = Invoke-RestMethod -Uri "http://localhost:8000/health" -TimeoutSec 5
-    $idx = $health.index_size
+    $idx = 0
+    foreach ($f in @("index_size","embedding_vectors","corpus_size")) { if ($health.$f) { $idx = [int]$health.$f; break } }
     Write-Host "  Server OK. FAISS index_size=$idx" -ForegroundColor $(if ($idx -gt 1000) { "Green" } else { "Red" })
     if ($idx -lt 100) {
         Write-Host "  ERROR: FAISS still has $idx vectors. Run fix_gap1_reindex.ps1 and restart server first." -ForegroundColor Red
