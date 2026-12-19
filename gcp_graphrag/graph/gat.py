@@ -152,7 +152,10 @@ class ProvAwareHGAT:
                 head_aggs.append(np.tanh(agg))    # σ(·)
 
             # Average over active heads (Eq. 9)
-            H_new[i] = np.mean(head_aggs, axis=0)
+            # GAT_AGG_WEIGHT (default 1.0 = current neighbour-only update). <1 keeps part of the
+            # node's own representation (residual / self-loop), as in standard GAT.
+            _w = float(__import__("os").environ.get("GAT_AGG_WEIGHT", "1.0"))
+            H_new[i] = (1.0 - _w) * H[i] + _w * np.mean(head_aggs, axis=0)
 
         return H_new
 

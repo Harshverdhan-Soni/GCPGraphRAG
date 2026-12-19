@@ -24,6 +24,9 @@ class FAISSIndexer:
             logger.warning("faiss not installed – falling back to NumPy brute-force.")
             self._embeddings = embeddings
         self.metadata = metadata
+        # Keep a reference to the vectors so search() can attach each candidate's embedding;
+        # the graph builder (edges, coherence, diversity) and MMR need real vectors, not random stubs.
+        self._vecs = np.asarray(embeddings)
         logger.info(f"Index built: {len(metadata)} documents, dim={self.dim}.")
 
     def search(self, query_vec: np.ndarray, top_k: int) -> list[dict]:
@@ -38,6 +41,8 @@ class FAISSIndexer:
             entry = dict(self.metadata[idx])
             entry["score"] = float(score)
             entry["id"]    = int(idx)
+            if getattr(self, "_vecs", None) is not None and 0 <= idx < len(self._vecs):
+                entry["embedding"] = self._vecs[idx]
             results.append(entry)
         return results
 
@@ -64,6 +69,7 @@ class FAISSIndexer:
         scores      = (self._embeddings @ query_vec.T).squeeze()
         top_indices = np.argsort(scores)[::-1][:top_k]
         return [
-            {**dict(self.metadata[idx]), "score": float(scores[idx]), "id": int(idx)}
+            {**dict(self.metadata[idx]), "score": float(scores[idx]), "id": int(idx),
+             "embedding": self._embeddings[idx]}
             for idx in top_indices
         ]

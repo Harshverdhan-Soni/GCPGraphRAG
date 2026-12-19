@@ -119,7 +119,8 @@ class MultilingualGenerator:
         is_tinyllama = "tinyllama" in model.lower()
         is_phi3      = "phi3" in model.lower()
 
-        context = self._linearise(evidence, max_chars_per_chunk=250)
+        _short = getattr(self, "answer_style", None) == "short"   # research/benchmark mode only
+        context = self._linearise(evidence, max_chars_per_chunk=(800 if _short else 250))
 
         if is_indian and is_tinyllama:
             prompt = self._build_prompt_hindi_tinyllama(query, context, lang)
@@ -165,6 +166,10 @@ class MultilingualGenerator:
                 f"<</SYS>>\n\n"
                 f"{prompt} [/INST]"
             )
+        elif _short:
+            # Benchmark mode: Ollama already applies the model's chat template on /api/generate;
+            # hand-written [INST] markers get double-wrapped and make Mistral echo "[/INST]".
+            full_prompt = f"You are a precise research assistant. Answer using ONLY the provided evidence.\n\n{prompt}"
         else:
             full_prompt = (
                 f"[INST] You are a precise research assistant. "
@@ -179,21 +184,33 @@ class MultilingualGenerator:
             "stream":     False,
             "keep_alive": "10m",
             "options": {
-                "temperature":  0.1,
-                "top_p":        0.9,
-                "num_predict":  250,
-                "num_ctx":      2048,
-                "stop": ["</s>", "[/INST]", "<|end|>", "<|user|>",
-                         "<|system|>", "Postscript", "Note:", "I hope"],
+                "temperature":  0.0 if _short else 0.1,
+                "top_p":        1.0 if _short else 0.9,
+                "num_predict":  64  if _short else 250,
+                "num_ctx":      4096 if _short else 2048,
+                "stop": [x for x in ["</s>", "[/INST]", "<|end|>", "<|user|>",
+                                     "<|system|>", "Postscript", "Note:", "I hope"]
+                         if not (_short and x == "[/INST]")],   # benchmark: model may echo [/INST] before answering
             },
         }
-        res = requests.post(f"{self._ollama_url()}/api/generate", json=payload, timeout=600)
+        if _short:
+            # Benchmark mode: use the chat endpoint (the model's own template, no "Answer:" completion cue).
+            _user = full_prompt.rstrip()
+            if _user.endswith("Answer:"):
+                _user = _user[: -len("Answer:")].rstrip()
+            chat_payload = {"model": model, "stream": False, "keep_alive": "10m",
+                            "messages": [{"role": "user", "content": _user}],
+                            "options": payload["options"]}
+            res = requests.post(f"{self._ollama_url()}/api/chat", json=chat_payload, timeout=600)
+        else:
+            res = requests.post(f"{self._ollama_url()}/api/generate", json=payload, timeout=600)
 
         if not res.ok:
             err = res.json().get("error", res.text) if res.content else res.text
             raise RuntimeError(f"Ollama {res.status_code}: {err}")
 
-        response_text = res.json().get("response", "").strip()
+        _j = res.json()
+        response_text = (_j.get("message", {}).get("content", "") if _short else _j.get("response", "")).strip()
         response_text = self._clean_response(response_text, lang)
 
         if not response_text:
@@ -400,6 +417,20 @@ class MultilingualGenerator:
     # ── Helpers ───────────────────────────────────────────────────────
 
     def _build_prompt(self, query: str, context: str, lang: str) -> str:
+        if getattr(self, "answer_style", None) == "short":
+            # Benchmark mode (extractive-QA scoring): the gold answers are short
+            # spans, so ask for a span, not an explanation.
+            return (
+                "Answer the question using ONLY the evidence below.\n"
+                "Reply with the shortest possible answer: a name, number, date or short phrase "
+                "(for yes/no questions reply only \"yes\" or \"no\"). "
+                "Do not explain and do not repeat the question.\n\n"
+                "Examples of the expected answer format:\n"
+                "Question: Were both directors born in the same country?\nAnswer: yes\n"
+                "Question: Which city hosted the 1996 Summer Olympics?\nAnswer: Atlanta\n\n"
+                f"--- EVIDENCE ---\n{context}\n--- END EVIDENCE ---\n\n"
+                f"Question: {query}\n\nAnswer:"
+            )
         return (
             f"Using ONLY the evidence below, answer the question accurately.\n"
             f"If the evidence does not contain the answer, say so clearly.\n"
@@ -424,14 +455,33 @@ class MultilingualGenerator:
             evidence, key=lambda e: e.get("importance_score", 0), reverse=True
         )
         parts = []
+        _short = getattr(self, "answer_style", None) == "short"
         for e in sorted_ev:
             c = str(e.get("content", "")).strip()
             if len(c) > max_chars_per_chunk:
                 c = c[:max_chars_per_chunk] + "…"
-            parts.append(f"[{e['source']} | {e['modality']} | {e['lang']}]\n{c}")
+            if _short:
+                # Benchmark mode: plain "Title: ... / text" blocks. The bracketed
+                # "[source | modality | lang]" header was sometimes copied as the answer.
+                import html as _html
+                title = _html.unescape(str(e["source"])).replace("_", " ")
+                parts.append(f"Title: {title}\nText: {c}")
+            else:
+                parts.append(f"[{e['source']} | {e['modality']} | {e['lang']}]\n{c}")
         return "\n\n".join(parts)
 
     def _clean_response(self, text: str, lang: str) -> str:
+        if getattr(self, "answer_style", None) == "short":
+            # Benchmark mode only: the model sometimes echoes the "Answer:" cue or emits
+            # markdown links; strip those so span-based EM/F1 score the answer itself.
+            import re as _re
+            text = _re.sub(r"\[/?INST\]", "", text).strip()   # echoed template markers
+            text = _re.sub(r"^\s*\[[^\]\n]*\|[^\]\n]*\|[^\]\n]*\]\s*","",text)   # echoed chunk header
+            text = _re.sub(r"^\s*(title|text)\s*:\s*","",text,flags=_re.I)
+            text = _re.sub(r"\[([^\]]*)\]\((?:[^)(]|\([^)]*\))*\)", r"\1", text)
+            text = _re.sub(r"^\s*(final\s+)?answer\s*[:\-]\s*", "", text, flags=_re.I)
+            text = text.strip().splitlines()[0].strip() if text.strip() else ""
+            return text.rstrip(".").strip()
         cutoffs = [
             "Postscript:", "P.S.", "I hope you found",
             "If you have any further", "Feel free to ask",

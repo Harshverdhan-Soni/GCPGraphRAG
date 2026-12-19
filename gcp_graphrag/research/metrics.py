@@ -35,7 +35,12 @@ METRIC_KEYS = [
 
 
 def _norm_title(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s).strip().lower())
+    """Normalise a title/source for matching: HTML-unescape (&quot; etc.),
+    treat underscores as spaces (corpus sources are file stems like
+    'Scott_Derrickson'), strip, lowercase, collapse whitespace."""
+    import html
+    t = html.unescape(str(s)).replace("_", " ")
+    return re.sub(r"\s+", " ", t.strip().lower())
 
 
 def recall_at_k(retrieved_sources, gold_sources, k):

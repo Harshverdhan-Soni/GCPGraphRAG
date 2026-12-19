@@ -68,6 +68,7 @@ class ResearchPipeline:
         self.gat           = GraphAttentionNetwork(config)
         self.pruner        = GraphContextPruner(config)
         self.generator     = MultilingualGenerator(config)
+        self.generator.answer_style = "short"   # benchmark mode: short-span answers (see generation/generator.py)
 
     # ── Setup ────────────────────────────────────────────────────────────
     def index_corpus(self, documents: list) -> None:
@@ -215,6 +216,7 @@ class ResearchPipeline:
     def _run_graph(self, baseline, candidates, q_emb, token_budget):
         graph = self.graph_builder.build(candidates, q_emb)
         importance = self.gat.propagate(graph, q_emb)
+        importance = self._apply_importance_mode(graph, importance)
 
         if baseline == "gcp_graphrag":
             evidence, token_stats = self.pruner.prune(graph, importance, token_budget)
@@ -223,6 +225,32 @@ class ResearchPipeline:
 
         graph_stats = {"num_nodes": graph.num_nodes, "num_edges": graph.num_edges, "density": graph.density}
         return evidence, token_stats, graph_stats
+
+    def _apply_importance_mode(self, graph, importance):
+        """Diagnostic switch (env IMPORTANCE_MODE): 'propagated' (default, paper),
+        'retrieval' (raw retrieval score), or 'mix:<lam>' = (1-lam)*retrieval + lam*propagated,
+        both min-max normalised per query."""
+        import os
+        mode = os.environ.get("IMPORTANCE_MODE", "propagated")
+        if mode == "propagated" or not graph.nodes:
+            return importance
+        def norm(d):
+            v = list(d.values()); lo, hi = min(v), max(v)
+            return {k: (x - lo) / (hi - lo) if hi > lo else 0.0 for k, x in d.items()}
+        ret = norm({n.id: float(n.retrieval_score) for n in graph.nodes})
+        if mode == "retrieval":
+            out = ret
+        elif mode.startswith("mix:"):
+            lam = float(mode.split(":")[1])
+            prop = norm({n.id: float(importance.get(n.id, 0.0)) for n in graph.nodes})
+            out = {k: (1 - lam) * ret[k] + lam * prop[k] for k in ret}
+        else:
+            return importance
+        # The generator orders prompt chunks by node.importance_score, so keep it in sync
+        # with the scores actually used for selection (otherwise prompt order stays GAT-driven).
+        for n in graph.nodes:
+            n.importance_score = out[n.id]
+        return out
 
     def _topk_prune(self, graph, importance_scores, token_budget):
         """Vanilla-GraphRAG ablation: rank purely by GAT importance and

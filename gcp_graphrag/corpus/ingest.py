@@ -318,13 +318,13 @@ def _read_text(path: Path) -> str:
             return BeautifulSoup(path.read_bytes(), "html.parser").get_text(separator="\n")
         if ext == ".csv":
             import csv, io
-            rows = list(csv.reader(io.StringIO(path.read_text(errors="ignore"))))
+            rows = list(csv.reader(io.StringIO(path.read_text(encoding="utf-8", errors="replace"))))
             return "\n".join(",".join(r) for r in rows)
         if ext == ".json":
             import json
-            data = json.loads(path.read_text(errors="ignore"))
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
             return json.dumps(data, indent=2) if isinstance(data, (dict, list)) else str(data)
-        return path.read_text(errors="ignore")
+        return path.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         logger.warning(f"Could not read {path.name}: {e} – treating as empty")
         return ""

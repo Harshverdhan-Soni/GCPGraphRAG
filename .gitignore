@@ -56,3 +56,5 @@ gcp_graphrag/research/musique_data_v1.0/
 
 gcp_graphrag/corpus/files/uploads/
 ~$*
+
+gcp_graphrag/agent/

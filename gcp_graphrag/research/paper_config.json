@@ -1,0 +1,15 @@
+{
+  "relevance_weight": 0.4,
+  "coherence_weight": 0.3,
+  "provenance_weight": 0.2,
+  "diversity_weight": 0.1,
+  "density_floor": 0.0,
+  "top_k": 8,
+  "context_length": 1024,
+  "edge_threshold": 0.6,
+  "cross_lingual_threshold": 0.55,
+  "num_gat_layers": 2,
+  "num_heads": 4,
+  "device": "cuda",
+  "_note": "\u03b5=0 (Theorem 1 setting) and K=8 (paper Table hyperparameters); context_length unchanged."
+}

@@ -77,6 +77,9 @@ def _cfg_from_dict(d: dict) -> PipelineConfig:
             relevance_weight=d.get("relevance_weight", base.gcp.relevance_weight),
             coherence_weight=d.get("coherence_weight", base.gcp.coherence_weight),
             provenance_weight=d.get("provenance_weight", base.gcp.provenance_weight),
+            diversity_weight=d.get("diversity_weight", base.gcp.diversity_weight),
+            density_floor=d.get("density_floor", base.gcp.density_floor),
+            seed_enum_size=d.get("seed_enum_size", base.gcp.seed_enum_size),
             solver=d.get("solver", base.gcp.solver),
         ),
         model=ModelConfig(
@@ -92,11 +95,11 @@ def _cfg_from_dict(d: dict) -> PipelineConfig:
 
 def run_experiment(dataset: str, baselines: list = None, seeds: int = 3,
                     base_cfg: dict = None, limit: int = None,
-                    lang: str = None, progress_cb=None) -> dict:
+                    lang: str = None, progress_cb=None, skip: int = 0) -> dict:
     base_cfg = dict(base_cfg or {})
     baselines = [b for b in (baselines or []) if b in BASELINES] or list(BASELINES)
 
-    queries = ds.load_queries(dataset, lang=lang, limit=limit)
+    queries = ds.load_queries(dataset, lang=lang, limit=(limit + skip) if limit else None)[skip:]
     if not queries:
         raise ValueError(
             f"No prepared queries found for dataset '{dataset}'. "

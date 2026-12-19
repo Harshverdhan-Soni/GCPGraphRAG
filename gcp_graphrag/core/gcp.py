@@ -199,7 +199,8 @@ class GraphContextPruner:
 
                 # Marginal gain Δ(v|S) — Eq. (6)
                 delta_v = self._marginal_gain(v, m_S, R, C, P, Sim, N)
-                density = delta_v / max(cost_v, 1.0)
+                # GCP_COST_EXP (default 1.0 = paper's density rule Δ/t); <1 favours relevance over cheapness
+                density = delta_v / (max(cost_v, 1.0) ** float(__import__("os").environ.get("GCP_COST_EXP", "1.0")))
 
                 if density > best_dens:
                     best_dens = density
@@ -279,8 +280,18 @@ class GraphContextPruner:
         Δ(v|S) = α·R_v + β·C_v + γ·P_v + (δ/|V|)·Σ_u max(0, sim(u,v) − m_S(u))
         [Eq. 6]
         """
+        # Redundancy-aware relevance (opt-in; GCP_REDUND=0 keeps the paper's modular relevance).
+        # A candidate's relevance credit is reduced when it is near-identical to something already
+        # selected: factor = 1 - rho * clip((max_sim_to_S - tau) / (1 - tau), 0, 1).
+        _os = __import__("os")
+        _rho = float(_os.environ.get("GCP_REDUND", "0"))
+        if _rho > 0.0:
+            _tau = float(_os.environ.get("GCP_REDUND_TAU", "0.85"))
+            _f = 1.0 - _rho * min(1.0, max(0.0, (float(m_S[v]) - _tau) / max(1e-6, 1.0 - _tau)))
+        else:
+            _f = 1.0
         modular_gain = (
-            self.w_rel  * float(R[v])
+            self.w_rel  * float(R[v]) * _f
           + self.w_coh  * float(C[v])
           + self.w_prov * float(P[v])
         )

@@ -36,7 +36,7 @@ class EmbeddingConfig:
     max_seq_length: int = 512
     # Batch size for corpus encoding
     batch_size: int = 32
-    use_gpu: bool = False
+    use_gpu: bool = True   # auto-falls back to CPU if CUDA is unavailable (see embedder._detect_device)
 
 
 @dataclass
